@@ -1181,6 +1181,7 @@ static void hook_threadVCViewDidLayout(id self, SEL _cmd) {
 }
 
 static void hook_threadVCViewWillDisappear(id self, SEL _cmd, BOOL animated) {
+    gOrigThreadVCViewWillDisappear(self, _cmd, animated);
     SRLChatThemeState *st = SRLGetChatThemeState(self);
     if (!st || !st->savedNavBarBlurState || ![self isKindOfClass:[UIViewController class]]) return;
 
