@@ -1,4 +1,4 @@
-name: Build W00TW34K & w00tanti dylibs
+name: Build W00TW34K, w00tanti & W00TLayout dylibs
 
 on:
   workflow_dispatch:
@@ -6,7 +6,9 @@ on:
     paths:
       - 'Tweak.m'
       - 'w00tanti.m'
+      - 'W00TLayout.m'
       - 'Makefile'
+      - 'Makefile.layout'
       - '.github/workflows/build.yml'
 
 jobs:
@@ -15,10 +17,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build W00TW34K.dylib & w00tanti.dylib (arm64, iOS 15.1+)
+      - name: Build W00TW34K.dylib, w00tanti.dylib & W00TLayout.dylib (arm64, iOS 15.1+)
         run: |
           make
-          for d in build/W00TW34K.dylib build/w00tanti.dylib; do
+          for d in build/W00TW34K.dylib build/w00tanti.dylib build/W00TLayout.dylib; do
             echo "=== $d ==="
             file "$d"
             otool -L "$d"
@@ -36,3 +38,9 @@ jobs:
         with:
           name: w00tanti-arm64
           path: build/w00tanti.dylib
+
+      - name: Upload W00TLayout artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: W00TLayout-arm64
+          path: build/W00TLayout.dylib

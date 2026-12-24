@@ -8,11 +8,19 @@ import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 
-const MESSENGER_IPA = process.argv[2] || 'c:\\Users\\w00t\\Downloads\\AyuGram Desktop\\Messenger-591-LEM-2.1.3.ipa';
-const FACEBOOK_IPA = process.argv[3] || 'c:\\Users\\w00t\\Downloads\\Facebook_588.1.0_MaxFB_v1.0.85.ipa';
+const LAYOUT_ONLY = process.argv.includes('--layout-only');
+const posArgs = process.argv.slice(2).filter(a => !a.startsWith('--'));
+const MESSENGER_IPA = posArgs[0] || (
+  fs.existsSync('c:\\Users\\w00t\\Downloads\\AyuGram Desktop\\Messenger-591-LEM-2.1.3.ipa')
+    ? 'c:\\Users\\w00t\\Downloads\\AyuGram Desktop\\Messenger-591-LEM-2.1.3.ipa'
+    : 'c:\\Users\\w00t\\Downloads\\Messenger_lemmod_.ipa'
+);
+const FACEBOOK_IPA = posArgs[1] || 'c:\\Users\\w00t\\Downloads\\Facebook_588.1.0_MaxFB_v1.0.85.ipa';
+const FACEBOOK_PV_IPA = posArgs[2] || 'c:\\Users\\w00t\\Downloads\\AyuGram Desktop\\Facebook-PV.ipa';
 const BASE_DIR = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')));
 const TWEAK_PATH = path.join(BASE_DIR, 'Tweak.m');
 const ANTI_PATH = path.join(BASE_DIR, 'w00tanti.m');
+const LAYOUT_PATH = path.join(BASE_DIR, 'W00TLayout.m');
 const MAKEFILE_PATH = path.join(BASE_DIR, 'Makefile');
 
 function readCStr(buf, off, maxLen = 1024) {
@@ -185,17 +193,55 @@ function parseObjCIndex(binPath) {
       for (const [k, v] of parseMethods(decodePtr(buf.readBigUInt64LE(co + 24)))) entry.classMethods.set(k, v);
     }
   }
-  return { classes, latin1: buf.toString('latin1') };
+  const exports = new Map();
+  let eoff = 32;
+  for (let i = 0; i < ncmds; i++) {
+    const cmd = buf.readUInt32LE(eoff), cs = buf.readUInt32LE(eoff + 4);
+    if (cmd === 0x80000033) {
+      const start = buf.readUInt32LE(eoff + 8), end = start + buf.readUInt32LE(eoff + 12);
+      const readULEB = (p) => {
+        let v = 0n, s = 0n;
+        while (p < end) { const b = buf[p++]; v |= BigInt(b & 0x7f) << s; if ((b & 0x80) === 0) break; s += 7n; }
+        return [v, p];
+      };
+      const walk = (nodeOff, prefix) => {
+        let p = start + nodeOff;
+        if (p >= end) return;
+        const [ts, p1] = readULEB(p);
+        p = p1;
+        if (ts > 0n) {
+          const [fl, p2] = readULEB(p);
+          if ((fl & 3n) === 0n) { const [ov] = readULEB(p2); exports.set(prefix, baseVm + ov); }
+          p = p1 + Number(ts);
+        }
+        if (p >= end) return;
+        const cc = buf[p++];
+        for (let c = 0; c < cc; c++) {
+          let edge = '';
+          while (p < end && buf[p] !== 0) edge += String.fromCharCode(buf[p++]);
+          p++;
+          const [co, pn] = readULEB(p);
+          p = pn;
+          walk(Number(co), prefix + edge);
+        }
+      };
+      walk(0, '');
+    }
+    eoff += cs;
+  }
+  return { buf, vmToOff, classes, exports, latin1: buf.toString('latin1') };
 }
 
 const tweakSrc = fs.readFileSync(TWEAK_PATH, 'utf8');
 const antiSrc = fs.readFileSync(ANTI_PATH, 'utf8');
+const layoutSrc = fs.readFileSync(LAYOUT_PATH, 'utf8');
 const makefileSrc = fs.readFileSync(MAKEFILE_PATH, 'utf8');
 assert.ok(makefileSrc.includes('-framework Security'), 'Makefile must link -framework Security for w00tanti.dylib');
 assert.ok(makefileSrc.includes('-framework CoreFoundation'), 'Makefile must link -framework CoreFoundation');
 assert.ok(makefileSrc.includes('-framework CoreGraphics'), 'Makefile must link -framework CoreGraphics');
 assert.ok(makefileSrc.includes('-framework QuartzCore'), 'Makefile must link -framework QuartzCore');
 assert.ok(makefileSrc.includes('ANTI_NAME    := w00tanti.dylib'), 'Makefile must build w00tanti.dylib');
+assert.ok(makefileSrc.includes('LAYOUT_NAME  := W00TLayout.dylib'), 'Makefile must build W00TLayout.dylib');
 assert.ok(tweakSrc.includes('#import <QuartzCore/QuartzCore.h>'), 'Tweak.m must import QuartzCore.h');
 assert.ok(!tweakSrc.includes('#import <Security/Security.h>'), 'Tweak.m should not import Security.h after split');
 assert.ok(!tweakSrc.includes('MCINetworkAccessTokenInvalidNotification'), 'Tweak.m should not contain anti-kick code after split');
@@ -395,6 +441,27 @@ const sharedAuthUtilsMethods = [
   ['+', 'LSAuthStorageUtils', 'isMissingExpectedUUIDInUserDefaults:', 'B20@0:8B16'],
 ];
 
+const layoutFacebook591Methods = [
+  ['-', 'FBMobileConfigContextObjcImpl', 'getBool:', 'B24@0:8{mc_bool_param_t=Q}16'],
+  ['-', 'FBMobileConfigContextObjcImpl', 'getBool:withDefault:', 'B28@0:8{mc_bool_param_t=Q}16B24'],
+  ['-', 'FBMobileConfigContextObjcImpl', 'getBool:withOptions:', 'B32@0:8{mc_bool_param_t=Q}16@24'],
+  ['-', 'FBMobileConfigContextObjcImpl', 'getBool:withOptions:withDefault:', 'B36@0:8{mc_bool_param_t=Q}16@24B32'],
+  ['-', 'FBMobileConfigContextObjcImpl', 'getDouble:', 'd24@0:8{mc_double_param_t=Q}16'],
+  ['-', 'FBMobileConfigContextObjcImpl', 'getDouble:withDefault:', 'd32@0:8{mc_double_param_t=Q}16d24'],
+  ['-', 'FBMobileConfigContextObjcImpl', 'getDouble:withOptions:', 'd32@0:8{mc_double_param_t=Q}16@24'],
+  ['-', 'FBMobileConfigContextObjcImpl', 'getDouble:withOptions:withDefault:', 'd40@0:8{mc_double_param_t=Q}16@24d32'],
+  ['-', 'FBMobileConfigContextObjcImpl', 'getInt64:', 'q24@0:8{mc_long_param_t=Q}16'],
+  ['-', 'FBMobileConfigContextObjcImpl', 'getInt64:withDefault:', 'q32@0:8{mc_long_param_t=Q}16q24'],
+  ['-', 'FBMobileConfigContextObjcImpl', 'getInt64:withOptions:', 'q32@0:8{mc_long_param_t=Q}16@24'],
+  ['-', 'FBMobileConfigContextObjcImpl', 'getInt64:withOptions:withDefault:', 'q40@0:8{mc_long_param_t=Q}16@24q32'],
+  ['+', '_TtC18FBProfileMediaSize29FBProfileMediaSizeStaticFuncs', 'profileMediaComponentSize:', 'd24@0:8@16'],
+  ['+', '_TtC18FBProfileMediaSize29FBProfileMediaSizeStaticFuncs', 'profileMediaComponentSizeCenterAligned', 'd16@0:8'],
+  ['-', 'FBTabBarAndContentView', 'layoutSubviews', 'v16@0:8'],
+  ['-', 'FBTabBarAndContentView', 'setIsTabBarFloating:animated:', 'v24@0:8B16B20'],
+  ['-', 'FBTabBarAndContentView', 'isTabBarFloating', 'B16@0:8'],
+  ['-', 'FBTabBarAndContentView', 'tabBarContainerView', '@16@0:8'],
+];
+
 function checkIvars(label, classMap, ivarSpecs) {
   for (const [cls, ivar, expectedType] of ivarSpecs) {
     assert.ok(tweakSrc.includes(`"${ivar}"`), `Tweak.m missing ivar ref ${ivar}`);
@@ -418,6 +485,7 @@ const verifiedSels = new Set();
 let totalMethodChecks = 0;
 
 // 1) Verify Messenger 591 IPA
+if (!LAYOUT_ONLY) {
 const msgr = extractEntries(MESSENGER_IPA, [
   ['Payload/Messenger.app/Frameworks/LightSpeedCore.framework/LightSpeedCore', 'LightSpeedCore'],
   ['Payload/Messenger.app/Frameworks/LightSpeedEngine.framework/LightSpeedEngine', 'LightSpeedEngine'],
@@ -471,8 +539,65 @@ try {
 } finally {
   fs.rmSync(fb.tmpDir, { recursive: true, force: true });
 }
+}
 
-// 3) Assert every hooked selector across BOTH Tweak.m and w00tanti.m is accounted for
+// 3) Verify W00TLayout.m against Facebook-PV.ipa (591.0.0.56.71) or extracted FBSharedFramework binary
+assert.ok(fs.existsSync(FACEBOOK_PV_IPA), `Missing Facebook-PV IPA or FBSharedFramework binary: ${FACEBOOK_PV_IPA}`);
+let layoutHookCount = 0;
+{
+  const isRawBin = !FACEBOOK_PV_IPA.toLowerCase().endsWith('.ipa');
+  const fbpv = isRawBin
+    ? { tmpDir: null, outPaths: { FBSharedFramework: FACEBOOK_PV_IPA } }
+    : extractEntries(FACEBOOK_PV_IPA, [
+        ['Payload/Facebook.app/Frameworks/FBSharedFramework.framework/FBSharedFramework', 'FBSharedFramework'],
+      ]);
+  try {
+    const pvShared = parseObjCIndex(fbpv.outPaths.FBSharedFramework);
+    checkMethods('Facebook-PV/FBSharedFramework', pvShared.classes, layoutFacebook591Methods, verifiedSels);
+    totalMethodChecks += layoutFacebook591Methods.length;
+    assert.ok(pvShared.classes.has('FBTabBarFloatableContainerView'), 'Facebook-PV missing FBTabBarFloatableContainerView');
+
+    const expectedExports = [
+      ['_ios_profile_first_impression_2026', 0x084an, [[0, 0x084a0000n], [1, 0x084a0002n], [2, 0x084a0004n], [3, 0x084a0005n], [4, 0x084a0008n]]],
+      ['_ios_profile_redesign_h1_2025', 0x02ean, [[3, 0x02ea0006n], [4, 0x02ea0008n]]],
+      ['_ios_profile_new_cover_photo_edit_2026', 0x08f6n, [[0, 0x08f60000n]]],
+      ['_fb_ios_profile_bug_fixes_2026', 0x07e4n, [[1, 0x07e40001n], [9, 0x07e40013n]]],
+      ['_ios_profile_highlights_tray_refresh_26_h1', 0x0915n, [[0, 0x09150000n], [1, 0x09150001n], [2, 0x09150002n]]],
+      ['_fbios_navigation_floating_tab_bar', 0x02bcn, [[0, 0x02bc0000n]]],
+    ];
+    for (const [sym, cfgId, checks] of expectedExports) {
+      const vm = pvShared.exports.get(sym);
+      assert.ok(vm, `Facebook-PV FBSharedFramework missing export ${sym}`);
+      const fo = pvShared.vmToOff(vm);
+      assert.ok(fo >= 0, `Invalid file offset for export ${sym}`);
+      const q0 = pvShared.buf.readBigUInt64LE(fo);
+      assert.equal((q0 >> 32n) & 0xfffn, cfgId, `Config ID mismatch for ${sym}`);
+      for (const [idx, expectedKey28] of checks) {
+        const qi = pvShared.buf.readBigUInt64LE(fo + idx * 8);
+        assert.equal((qi >> 16n) & 0x0fffffffn, expectedKey28, `MC key mismatch for ${sym}[${idx}]`);
+      }
+      assert.ok(layoutSrc.includes(`"${sym.slice(1)}"`), `W00TLayout.m missing dlsym("${sym.slice(1)}")`);
+    }
+    const layoutHookRe = /replaceMethodChecked\([^,]+,\s*"([^"]+)",\s*"([^"]+)"/g;
+    let lm;
+    while ((lm = layoutHookRe.exec(layoutSrc)) !== null) {
+      layoutHookCount++;
+      assert.ok(verifiedSels.has(lm[1]), `Hooked selector "${lm[1]}" in W00TLayout.m not verified`);
+    }
+    layoutHookCount += 2; // profileMediaComponentSize: + layoutSubviews
+    assert.equal(layoutHookCount, 14, `Expected 14 hooks in W00TLayout.m, found ${layoutHookCount}`);
+  } finally {
+    if (fbpv.tmpDir) fs.rmSync(fbpv.tmpDir, { recursive: true, force: true });
+  }
+}
+
+// 4) Assert every hooked selector across BOTH Tweak.m and w00tanti.m is accounted for
+if (LAYOUT_ONLY) {
+  console.log(
+    `PASS: Verified ${totalMethodChecks} ObjC method/ABI checks, 6 MC export structs (15 keys), and ${layoutHookCount} W00TLayout hooks against ${path.basename(FACEBOOK_PV_IPA)}`
+  );
+  process.exit(0);
+}
 const foundationSels = new Set([
   'postNotification:',
   'postNotificationName:object:userInfo:',
@@ -499,5 +624,5 @@ assert.ok(tweakHookCount >= 25, `Expected >= 25 chat/UI hooks in Tweak.m, found 
 assert.ok(antiHookCount >= 58, `Expected >= 58 anti-kick hooks in w00tanti.m, found ${antiHookCount}`);
 
 console.log(
-  `PASS: Verified ${sharedChatIvars.length}x2 ivars, ${totalMethodChecks} ObjC method/ABI checks, 3 notification names, ${tweakHookCount} W00TW34K hooks + ${antiHookCount} w00tanti hooks across BOTH ${path.basename(MESSENGER_IPA)} and ${path.basename(FACEBOOK_IPA)}`
+  `PASS: Verified ${sharedChatIvars.length}x2 ivars, ${totalMethodChecks} ObjC method/ABI checks, 3 notification names, 6 MC export structs, ${tweakHookCount} W00TW34K hooks + ${antiHookCount} w00tanti hooks + ${layoutHookCount} W00TLayout hooks across ${path.basename(MESSENGER_IPA)}, ${path.basename(FACEBOOK_IPA)} & ${path.basename(FACEBOOK_PV_IPA)}`
 );
