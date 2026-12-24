@@ -1727,6 +1727,93 @@ static void SRLAttachLocalPicker(UIWindow *window) {
     [press release];
 }
 
+static char SRLPreviousComposerTextKey;
+static char SRLComposerCoversKey;
+
+static void SRLClearTypingCovers(UITextView *input) {
+    for (UIView *cover in objc_getAssociatedObject(input, &SRLComposerCoversKey))
+        [cover removeFromSuperview];
+    objc_setAssociatedObject(input, &SRLComposerCoversKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+// Reveal only newly inserted composed characters. Native text and selection stay intact.
+static void SRLAnimateComposerEdit(NSNotification *notification) {
+    UITextView *input = notification.object;
+    if (![input isKindOfClass:UITextView.class] || !input.window ||
+        !input.isFirstResponder || !input.editable || input.secureTextEntry) return;
+    if (!SRLFindThreadVCForView(input)) return;
+    NSString *current = input.text ?: @"";
+    NSString *previous = [[objc_getAssociatedObject(input, &SRLPreviousComposerTextKey) retain] autorelease];
+    objc_setAssociatedObject(input, &SRLPreviousComposerTextKey, current, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    if (!previous || UIAccessibilityIsReduceMotionEnabled() || input.markedTextRange) {
+        SRLClearTypingCovers(input);
+        return;
+    }
+    if ([current isEqualToString:previous]) return;
+    if (![current hasPrefix:previous]) SRLClearTypingCovers(input);
+    NSUInteger prefix = 0, suffix = 0;
+    while (prefix < MIN(previous.length, current.length) &&
+           [previous characterAtIndex:prefix] == [current characterAtIndex:prefix]) prefix++;
+    while (suffix < previous.length - prefix && suffix < current.length - prefix &&
+           [previous characterAtIndex:previous.length - suffix - 1] ==
+           [current characterAtIndex:current.length - suffix - 1]) suffix++;
+    NSUInteger length = current.length - prefix - suffix;
+    if (!length || length > 32) return; // Avoid animating large pastes.
+    UIColor *background = nil;
+    for (UIView *ancestor = input; ancestor; ancestor = ancestor.superview) {
+        UIColor *candidate = [ancestor.backgroundColor resolvedColorWithTraitCollection:input.traitCollection];
+        if (candidate && CGColorGetAlpha(candidate.CGColor) >= 0.999) {
+            background = candidate;
+            break;
+        }
+    }
+    if (!background) return;
+    NSMutableArray *covers = objc_getAssociatedObject(input, &SRLComposerCoversKey);
+    if (!covers) covers = [NSMutableArray array];
+    objc_setAssociatedObject(input, &SRLComposerCoversKey, covers, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [input layoutIfNeeded];
+    NSRange inserted = [current rangeOfComposedCharacterSequencesForRange:NSMakeRange(prefix, length)];
+    [current enumerateSubstringsInRange:inserted options:NSStringEnumerationByComposedCharacterSequences
+        usingBlock:^(NSString *substring, NSRange range, NSRange enclosing, BOOL *stop) {
+            UITextPosition *start = [input positionFromPosition:input.beginningOfDocument offset:range.location];
+            if (!start) return;
+            UITextPosition *end = [input positionFromPosition:start offset:range.length];
+            if (!end) return;
+            CGRect rect = [input firstRectForRange:[input textRangeFromPosition:start toPosition:end]];
+            if (CGRectIsEmpty(rect) || CGRectIsNull(rect) || CGRectIsInfinite(rect)) return;
+            if (range.location + range.length > input.textStorage.length ||
+                ![substring stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length) return;
+            UIView *cover = [[[UIView alloc] initWithFrame:rect] autorelease];
+            cover.clipsToBounds = YES;
+            cover.accessibilityElementsHidden = YES;
+            UILabel *glyph = [[[UILabel alloc] initWithFrame:cover.bounds] autorelease];
+            glyph.font = input.font ?: [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+            glyph.textColor = input.textColor ?: UIColor.labelColor;
+            glyph.attributedText = [input.textStorage attributedSubstringFromRange:range];
+            glyph.lineBreakMode = NSLineBreakByClipping;
+            glyph.alpha = 0;
+            glyph.transform = CGAffineTransformMakeTranslation(0, 2.5);
+            [cover addSubview:glyph];
+            cover.backgroundColor = background;
+            cover.userInteractionEnabled = NO;
+            cover.isAccessibilityElement = NO;
+            [input addSubview:cover];
+            [covers addObject:cover];
+            [UIView animateWithDuration:0.17 delay:0 options:UIViewAnimationOptionCurveEaseOut |
+                UIViewAnimationOptionAllowUserInteraction animations:^{
+                    glyph.alpha = 1;
+                    glyph.transform = CGAffineTransformIdentity;
+                } completion:nil];
+            [UIView animateWithDuration:0.07 delay:0.13 options:UIViewAnimationOptionCurveEaseOut |
+                UIViewAnimationOptionAllowUserInteraction animations:^{
+                    cover.alpha = 0;
+                } completion:^(BOOL finished) {
+                    [cover removeFromSuperview];
+                    [covers removeObjectIdenticalTo:cover];
+                }];
+        }];
+}
+
 __attribute__((constructor))
 static void SRLInit(void) {
     @autoreleasepool {
@@ -1736,6 +1823,17 @@ static void SRLInit(void) {
                 [NSBundle.mainBundle.executablePath.lastPathComponent isEqualToString:@"Messenger"] ||
                 objc_getClass("LSAppDelegate")) {
                 dispatch_async(dispatch_get_main_queue(), ^{
+                    [[NSNotificationCenter defaultCenter] addObserverForName:UITextViewTextDidBeginEditingNotification
+                        object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
+                            UITextView *input = note.object;
+                            if (input.secureTextEntry || !SRLFindThreadVCForView(input)) return;
+                            objc_setAssociatedObject(input, &SRLPreviousComposerTextKey,
+                                input.text ?: @"", OBJC_ASSOCIATION_COPY_NONATOMIC);
+                        }];
+                    [[NSNotificationCenter defaultCenter] addObserverForName:UITextViewTextDidChangeNotification
+                        object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
+                            SRLAnimateComposerEdit(note);
+                        }];
                     [[NSNotificationCenter defaultCenter] addObserverForName:UIWindowDidBecomeKeyNotification
                         object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
                             SRLAttachLocalPicker(note.object);
