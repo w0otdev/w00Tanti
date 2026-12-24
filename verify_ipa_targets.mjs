@@ -1,0 +1,441 @@
+// Self-check: verifies every class, ivar, instance/class selector, Objective-C method ABI encoding,
+// and notification string referenced by Tweak.m against BOTH real IPAs:
+//   1) Messenger 591 (LightSpeedCore + LightSpeedEngine)
+//   2) Facebook 588.1.0 (Facebook + FBSharedFramework + FBCameraFramework)
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import os from 'node:os';
+import path from 'node:path';
+
+const MESSENGER_IPA = process.argv[2] || 'c:\\Users\\w00t\\Downloads\\AyuGram Desktop\\Messenger-591-LEM-2.1.3.ipa';
+const FACEBOOK_IPA = process.argv[3] || 'c:\\Users\\w00t\\Downloads\\Facebook_588.1.0_MaxFB_v1.0.85.ipa';
+const BASE_DIR = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')));
+const TWEAK_PATH = path.join(BASE_DIR, 'Tweak.m');
+const MAKEFILE_PATH = path.join(BASE_DIR, 'Makefile');
+
+function readCStr(buf, off, maxLen = 1024) {
+  if (off < 0 || off >= buf.length) return '';
+  let end = off;
+  const lim = Math.min(buf.length, off + maxLen);
+  while (end < lim && buf[end] !== 0) end++;
+  return buf.subarray(off, end).toString('utf8');
+}
+
+function extractEntries(ipaPath, entries) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'srl-verify-'));
+  const outPaths = {};
+  const psPairs = entries.map(([zipEntry, name]) => {
+    const dest = path.join(tmpDir, name);
+    outPaths[name] = dest;
+    return `@('${zipEntry.replace(/'/g, "''")}', '${dest.replace(/'/g, "''")}')`;
+  }).join(',\n      ');
+  const ps = `
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $z = [System.IO.Compression.ZipFile]::OpenRead('${ipaPath.replace(/'/g, "''")}')
+    foreach ($pair in @(
+      ${psPairs}
+    )) {
+      $e = $z.GetEntry($pair[0])
+      if (-not $e) { throw "Missing $($pair[0]) in IPA" }
+      [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, $pair[1], $true)
+    }
+    $z.Dispose()
+  `;
+  execFileSync('pwsh', ['-NoProfile', '-Command', ps], { stdio: 'inherit' });
+  return { tmpDir, outPaths };
+}
+
+function parseObjCIndex(binPath) {
+  const buf = fs.readFileSync(binPath);
+  assert.equal(buf.readUInt32LE(0), 0xfeedfacf, `Expected 64-bit Mach-O: ${binPath}`);
+  const ncmds = buf.readUInt32LE(16);
+  const segments = [], sections = [];
+  let off = 32;
+  for (let i = 0; i < ncmds; i++) {
+    const cmd = buf.readUInt32LE(off);
+    const cmdsize = buf.readUInt32LE(off + 4);
+    if (cmd === 0x19) {
+      const segname = readCStr(buf, off + 8, 16);
+      const vmaddr = buf.readBigUInt64LE(off + 24);
+      const fileoff = buf.readBigUInt64LE(off + 40);
+      const filesize = buf.readBigUInt64LE(off + 48);
+      const nsects = buf.readUInt32LE(off + 64);
+      segments.push({ segname, vmaddr, fileoff, filesize });
+      let so = off + 72;
+      for (let s = 0; s < nsects; s++) {
+        sections.push({
+          sectname: readCStr(buf, so, 16),
+          addr: buf.readBigUInt64LE(so + 32),
+          size: buf.readBigUInt64LE(so + 40),
+          offset: buf.readUInt32LE(so + 48),
+        });
+        so += 80;
+      }
+    }
+    off += cmdsize;
+  }
+  const baseVm = segments.find(s => s.segname === '__TEXT').vmaddr;
+  const vmToOff = (vm) => {
+    for (const seg of segments) {
+      if (seg.filesize > 0n && vm >= seg.vmaddr && vm < seg.vmaddr + seg.filesize) {
+        return Number(seg.fileoff + (vm - seg.vmaddr));
+      }
+    }
+    return -1;
+  };
+  const decodePtr = (raw) => {
+    if (!raw) return 0n;
+    if (vmToOff(raw) >= 0) return raw;
+    if ((raw >> 63n) & 1n) return 0n;
+    if ((raw >> 62n) & 1n) {
+      const t = baseVm + (raw & 0xffffffffn);
+      if (vmToOff(t) >= 0) return t;
+    }
+    for (const cand of [baseVm + (raw & 0xfffffffffn), raw & 0xfffffffffn, raw & 0x7ffffffffffn]) {
+      if (vmToOff(cand) >= 0) return cand;
+    }
+    return 0n;
+  };
+  const getSec = (n) => sections.find(s => s.sectname === n);
+
+  const parseMethods = (mlVm) => {
+    const map = new Map();
+    const o = vmToOff(mlVm);
+    if (o < 0 || o + 8 > buf.length) return map;
+    const ef = buf.readUInt32LE(o), cnt = buf.readUInt32LE(o + 4);
+    const isSmall = (ef & 0x80000000) !== 0, isDirect = (ef & 0x40000000) !== 0, es = ef & 0xffff;
+    if (cnt > 20000 || (isSmall && es !== 12) || (!isSmall && es !== 24)) return map;
+    let co = o + 8, cv = mlVm + 8n;
+    for (let i = 0; i < cnt; i++) {
+      if (co + es > buf.length) break;
+      let name = '', types = '';
+      if (isSmall) {
+        const np = cv + BigInt(buf.readInt32LE(co));
+        if (isDirect) name = readCStr(buf, vmToOff(np));
+        else {
+          const sro = vmToOff(np);
+          const dec = sro >= 0 ? decodePtr(buf.readBigUInt64LE(sro)) : 0n;
+          name = readCStr(buf, dec ? vmToOff(dec) : sro);
+        }
+        types = readCStr(buf, vmToOff(cv + 4n + BigInt(buf.readInt32LE(co + 4))), 256);
+      } else {
+        name = readCStr(buf, vmToOff(decodePtr(buf.readBigUInt64LE(co))));
+        types = readCStr(buf, vmToOff(decodePtr(buf.readBigUInt64LE(co + 8))), 256);
+      }
+      map.set(name, types);
+      co += es; cv += BigInt(es);
+    }
+    return map;
+  };
+
+  const classes = new Map();
+  const csec = getSec('__objc_classlist');
+  if (csec) {
+    for (let i = 0; i < Number(csec.size) / 8; i++) {
+      const clsVm = decodePtr(buf.readBigUInt64LE(csec.offset + i * 8));
+      const co = vmToOff(clsVm); if (co < 0) continue;
+      const roOff = vmToOff(decodePtr(buf.readBigUInt64LE(co + 32) & ~7n)); if (roOff < 0) continue;
+      const name = readCStr(buf, vmToOff(decodePtr(buf.readBigUInt64LE(roOff + 24))), 256);
+      const ivars = new Map();
+      const ivVm = decodePtr(buf.readBigUInt64LE(roOff + 48));
+      if (ivVm) {
+        const io = vmToOff(ivVm);
+        if (io >= 0 && io + 8 <= buf.length) {
+          const es = buf.readUInt32LE(io), ic = buf.readUInt32LE(io + 4);
+          if (ic < 5000 && es >= 24) {
+            for (let j = 0; j < ic; j++) {
+              const cur = io + 8 + j * es;
+              if (cur + es > buf.length) break;
+              const n = readCStr(buf, vmToOff(decodePtr(buf.readBigUInt64LE(cur + 8))), 256);
+              const t = readCStr(buf, vmToOff(decodePtr(buf.readBigUInt64LE(cur + 16))), 256);
+              ivars.set(n, t);
+            }
+          }
+        }
+      }
+      const methods = parseMethods(decodePtr(buf.readBigUInt64LE(roOff + 32)));
+      let classMethods = new Map();
+      const metaVm = decodePtr(buf.readBigUInt64LE(co));
+      const mo = vmToOff(metaVm);
+      if (mo >= 0) {
+        const mroOff = vmToOff(decodePtr(buf.readBigUInt64LE(mo + 32) & ~7n));
+        if (mroOff >= 0) {
+          classMethods = parseMethods(decodePtr(buf.readBigUInt64LE(mroOff + 32)));
+        }
+      }
+      classes.set(name, { ivars, methods, classMethods });
+    }
+  }
+
+  const catsec = getSec('__objc_catlist');
+  if (catsec) {
+    for (let i = 0; i < Number(catsec.size) / 8; i++) {
+      const catVm = decodePtr(buf.readBigUInt64LE(catsec.offset + i * 8));
+      const co = vmToOff(catVm); if (co < 0) continue;
+      const clsVm = decodePtr(buf.readBigUInt64LE(co + 8));
+      if (!clsVm) continue;
+      const clo = vmToOff(clsVm); if (clo < 0) continue;
+      const ro = vmToOff(decodePtr(buf.readBigUInt64LE(clo + 32) & ~7n)); if (ro < 0) continue;
+      const cname = readCStr(buf, vmToOff(decodePtr(buf.readBigUInt64LE(ro + 24))), 256);
+      const entry = classes.get(cname);
+      if (!entry) continue;
+      for (const [k, v] of parseMethods(decodePtr(buf.readBigUInt64LE(co + 16)))) entry.methods.set(k, v);
+      for (const [k, v] of parseMethods(decodePtr(buf.readBigUInt64LE(co + 24)))) entry.classMethods.set(k, v);
+    }
+  }
+  return { classes, latin1: buf.toString('latin1') };
+}
+
+const tweakSrc = fs.readFileSync(TWEAK_PATH, 'utf8');
+const makefileSrc = fs.readFileSync(MAKEFILE_PATH, 'utf8');
+assert.ok(makefileSrc.includes('-framework Security'), 'Makefile must link -framework Security');
+assert.ok(makefileSrc.includes('-framework CoreFoundation'), 'Makefile must link -framework CoreFoundation');
+assert.ok(tweakSrc.includes('#import <Security/Security.h>'), 'Tweak.m must import Security.h');
+assert.ok(tweakSrc.includes('#import <CoreFoundation/CoreFoundation.h>'), 'Tweak.m must import CoreFoundation.h');
+
+const initSel =
+  'initWithMailbox:threadQueryKey:threadModel:threadEntryPoint:participants:threadTheme:' +
+  'capabilities:threadViewModelMap:mediaManager:mediaUploadHandler:backgroundTaskManager:' +
+  'messageSource:threadSessionIdentifier:initialMessageId:disableReadReceipts:' +
+  'metricContextsContainer:platformFoAContext:isOmnipickerPreview:parentViewHeight:' +
+  'attributionIDV2:composerSendBlock:composerFillBlock:minPrimarySortKeyLimit:' +
+  'maxPrimarySortKeyLimit:hideNullStateHeader:shouldHideIcebreakerOnLaunch:' +
+  'shouldHideMessagingLoadingIndicator:minMessageTimestampMsFilter:threadNavigationData:' +
+  'analyticsModule:shouldDisableInitialMessageReply:jumpToOldestUnread:';
+
+assert.equal((initSel.match(/:/g) || []).length, 32, 'Expected 32 colon parameters in initSel');
+
+const sharedChatIvars = [
+  ['MSGMessageListViewController', '_disableReadReceipts', 'B'],
+  ['MSGMessageListViewController', '_scrollTarget', '@"MSGScrollTarget"'],
+  ['MSGMessageListViewController', '_messageIslandId', '@"NSString"'],
+  ['MSGMessageListViewController', '_collectionView', '@"MSGMessageListCollectionView"'],
+  ['MSGMessageListViewController', '_layout', '@"MSGMessageListCollectionViewLayout"'],
+  ['MSGThreadViewController', '_messageListViewController', '@"MSGMessageListViewController"'],
+  ['MSGThreadViewController', '_threadView', '@"MSGThreadView"'],
+  ['MSGThreadViewController', '_navBarManager', '@"MSGThreadViewNavBarManager"'],
+  ['MSGThreadViewController', '_themeManager', '@"MSGThreadViewThemeManager"'],
+  ['MSGThreadViewController', '_threadQueryKey', '@"LSThreadQueryKey"'],
+  ['MSGThreadView', '_backgroundView', '@"UIView"'],
+  ['MSGThreadThemeBackgroundView', '_themeForceUpdate', 'B'],
+  ['MSGThreadViewThemeManager', '_themeCacheKey', '@"NSObject<NSCopying>"'],
+  ['MSGThreadViewThemeManager', '_navigationBarThemeSet', 'B'],
+  ['MSGThreadTheme', '_appTheme', '@"MDSTheme"'],
+];
+
+const sharedChatMethods = [
+  ['-', 'MSGMessageListViewController', initSel, '@240@0:8@16@24@32i40@44@52@60@68@76@84@92Q100@108@116B124@128@136B144d148@156@?164@?172q180q188B196B200B204@208@216@224B232B236'],
+  ['-', 'MSGMessageListViewController', 'viewDidLoad', 'v16@0:8'],
+  ['-', 'MSGMessageListViewController', 'viewWillAppear:', 'v20@0:8B16'],
+  ['-', 'MSGMessageListViewController', 'viewDidAppear:', 'v20@0:8B16'],
+  ['-', 'MSGMessageListViewController', 'setThreadModel:', 'v24@0:8@16'],
+  ['-', 'MSGMessageListViewController', '_handleApplicationDidBecomeActive:', 'v24@0:8@16'],
+  ['-', 'MSGMessageListViewController', '_handleWindowDidBecomeHidden:', 'v24@0:8@16'],
+  ['-', 'MSGMessageListViewController', '_listDidUpdateWithOldViewModels:newViewModels:diffingResult:', 'v40@0:8@16@24@32'],
+  ['-', 'MSGMessageListViewController', 'scrollViewWillBeginDragging:', 'v24@0:8@16'],
+  ['-', 'MSGThreadViewUserScopedPlugin', 'MSGThreadViewControllerProvider_MSGShowThreadViewControllerInstance:', 'v24@0:8@16'],
+  ['-', 'MSGThreadViewController', 'viewOptions', '@16@0:8'],
+  // Part 3: Per-chat light/dark toggle + header button
+  ['-', 'MSGThreadViewThemeManager', 'applyThemeUpdate:threadView:titleViewLoaderItem:sideswipePillView:viewController:', 'v56@0:8@16@24@32@40@48'],
+  ['-', 'MSGThreadViewNavBarManager', 'delegate', '@16@0:8'],
+  ['-', 'MSGThreadViewNavBarManager', 'titleViewRendererLoader', '@16@0:8'],
+  ['-', 'MSGThreadViewNavBarManager', 'updateRightBarButtonItems', 'v16@0:8'],
+  ['-', 'MSGThreadViewNavBarManager', '_forwardRightBarButtonViews:', 'v24@0:8@16'],
+  ['-', 'MSGThreadNavigationTitleViewDefaultRenderer', 'setRightBarButtons:toView:', 'v32@0:8@16@24'],
+  ['-', 'MSGThreadTheme', 'initWithThreadTheme:appTheme:location:mailbox:', '@48@0:8@16@24q32@40'],
+  ['-', 'MSGThreadTheme', '_updateThemeOptionIfNecessary:', 'v24@0:8@16'],
+  ['-', 'MDSTheme', 'themeOption', 'q16@0:8'],
+  ['-', 'LSThreadTheme', 'initWithCacheKey:defaultVariant:variantsByColorMode:variantsByHash:themeVariantsList:enableHashing:darkTestEnabled:shouldRegenerateOnPayloadChange:payload:defaultChromeAccentEligible:', '@80@0:8@16@24@32@40@48B56B60B64@68B76'],
+  ['-', 'LSThreadQueryKey', 'threadKeyOrClientThreadPK', 'q16@0:8'],
+];
+
+const sharedFXMethods = [
+  ['-', 'FXAccessLibrary', 'fetch:completion:', 'v32@0:8@16@?24'],
+  ['-', 'FXAccessLibrary', 'remove:completion:', 'v32@0:8@16@?24'],
+  ['-', 'FXFetchRequest', 'callerContext', '@16@0:8'],
+  ['-', 'FXRemoveRequest', 'logData', '@16@0:8'],
+  ['-', 'FXAccessLibraryLogData', 'logLocation', '@16@0:8'],
+  ['-', 'FXAccountItem', 'initWithUserID:authToken:appSource:credentialSource:', '@48@0:8@16@24q32q40'],
+  ['-', 'FXAccountItem', 'userID', '@16@0:8'],
+  ['-', 'FXAccountItem', 'authToken', '@16@0:8'],
+  ['-', 'FXAccountItem', 'appSource', 'q16@0:8'],
+  ['-', 'FXAccountItem', 'credentialSource', 'q16@0:8'],
+  ['-', 'FXAccountItem', 'genericData', '@16@0:8'],
+  ['-', 'FXAccountItem', 'savedSource', '@16@0:8'],
+  ['-', 'FXAccountItem', 'setSavedSource:', 'v24@0:8@16'],
+  ['-', 'FXAccountItem', 'joinGenericDataWithDict:', 'v24@0:8@16'],
+];
+
+const sharedLSEngineMethods = [
+  ['-', 'LSCachedCredentialsPersister', 'initWithKeychainController:availability:', '@32@0:8@16Q24'],
+  ['-', 'LSCachedCredentialsPersister', 'clearCachedCredentialsWithCompletion:', 'v24@0:8@?16'],
+  ['-', 'LSKeychainItemController', 'serviceID', '@16@0:8'],
+  ['-', 'LSKeychainItemController', 'loadItem:', '@24@0:8^@16'],
+  ['-', 'LSKeychainItemController', 'loadItemWithTargetQueue:onSuccess:onError:', 'v40@0:8@16@?24@?32'],
+  ['-', 'LSKeychainItemController', 'saveItem:error:', 'B32@0:8@16^@24'],
+  ['-', 'LSKeychainItemController', 'saveItem:withTargetQueue:onSuccess:onError:', 'v48@0:8@16@24@?32@?40'],
+  ['-', 'LSKeychainItemController', 'updateItem:error:', 'B32@0:8@?16^@24'],
+  ['-', 'LSKeychainItemController', 'updateItem:withTargetQueue:onSuccess:onError:', 'v48@0:8@?16@24@?32@?40'],
+  ['-', 'LSKeychainItemController', 'removeItem:', 'B24@0:8^@16'],
+  ['-', 'LSKeychainItemController', 'removeItemWithTargetQueue:onSuccess:onError:', 'v40@0:8@16@?24@?32'],
+  ['-', 'LSKeychainItem', 'initWithServiceID:userID:secretValue:accessibleAttr:isSynchronizable:genericData:', '@60@0:8@16@24@32@40B48@52'],
+  ['-', 'LSKeychainItem', 'copyWithAccessibleAttr:', '@24@0:8@16'],
+  ['-', 'LSKeychainItem', 'userID', '@16@0:8'],
+  ['-', 'LSKeychainItem', 'secretValue', '@16@0:8'],
+  ['-', 'LSKeychainItem', 'accessibleAttr', '@16@0:8'],
+  ['-', 'LSKeychainItem', 'isSynchronizable', 'B16@0:8'],
+  ['-', 'LSKeychainItem', 'genericData', '@16@0:8'],
+  ['+', '_TtC14LightSpeedAuth14LSAuthSettings', 'readStringForKey:defaultValue:', '@32@0:8@16@24'],
+  ['+', '_TtC14LightSpeedAuth14LSAuthSettings', 'writeString:forKey:', 'v32@0:8@16@24'],
+];
+
+const sharedFBKeychainMethods = [
+  ['-', 'FBKeychainItemController', 'serviceID', '@16@0:8'],
+  ['-', 'FBKeychainItemController', 'loadItem:', '@24@0:8^@16'],
+  ['-', 'FBKeychainItemController', 'loadItemWithTargetQueue:onSuccess:onError:', 'v40@0:8@16@?24@?32'],
+  ['-', 'FBKeychainItemController', 'saveItem:error:', 'B32@0:8@16^@24'],
+  ['-', 'FBKeychainItemController', 'saveItem:withTargetQueue:onSuccess:onError:', 'v48@0:8@16@24@?32@?40'],
+  ['-', 'FBKeychainItemController', 'updateItem:error:', 'B32@0:8@?16^@24'],
+  ['-', 'FBKeychainItemController', 'updateItem:withTargetQueue:onSuccess:onError:', 'v48@0:8@?16@24@?32@?40'],
+  ['-', 'FBKeychainItemController', 'removeItem:', 'B24@0:8^@16'],
+  ['-', 'FBKeychainItemController', 'removeItemWithTargetQueue:onSuccess:onError:', 'v40@0:8@16@?24@?32'],
+  ['-', 'FBKeychainItem', 'initWithServiceID:userID:secretValue:accessibleAttr:synchronizableAttr:genericData:', '@64@0:8@16@24@32^v40^v48@56'],
+  ['-', 'FBKeychainItem', 'copyWithAccessibleAttr:', '@24@0:8^v16'],
+  ['-', 'FBKeychainItem', 'userID', '@16@0:8'],
+  ['-', 'FBKeychainItem', 'secretValue', '@16@0:8'],
+  ['-', 'FBKeychainItem', 'accessibleAttr', '^v16@0:8'],
+  ['-', 'FBKeychainItem', 'synchronizableAttr', '^v16@0:8'],
+  ['-', 'FBKeychainItem', 'genericData', '@16@0:8'],
+];
+
+const messengerOnlyMethods = [
+  ['-', 'MSGMessageListCollectionViewLayout', 'setFirstLayoutAnchorTopVisibleItemIndex:', 'v24@0:8@16'],
+  ['-', 'LSAppDelegate', 'handleLogOutWithMailbox:entryPoint:shouldRetainSession:passwordlessLoginEnrolled:completion:', 'v48@0:8@16Q24B32B36@?40'],
+  ['-', 'LSAppDelegate', 'handleSwitchAccountForCAAWithMailbox:entryPoint:shouldRetainSession:parentVC:response:loginSource:', 'v60@0:8@16Q24B32@36@44@52'],
+  ['-', 'LSAppDelegate', 'handleLogoutAndLaunchMSplitRegistrationWithMailbox:entryPoint:msplitCreatorNonce:', 'v40@0:8@16Q24@32'],
+  ['-', 'LSAppDelegate', '_logOutDifferentActiveUserBeforeCAAPostLoginWithAuthData:completion:', 'v32@0:8@16@?24'],
+  ['-', 'LSAppDelegate', 'authStorage:willInvalidateAccessToken:', 'v32@0:8@16@24'],
+  ['-', 'LSAppDelegate', 'authStorage:didInvalidateAccessToken:authStorageAccountType:', 'v40@0:8@16@24q32'],
+  ['-', 'LSAppDelegate', 'presentLoginWindowWithReason:', 'v24@0:8@16'],
+];
+
+const facebookSessionMethods = [
+  ['-', 'FBCachedCredentialsPersister', 'initWithKeychainController:availability:', '@32@0:8@16Q24'],
+  ['-', 'FBAPISessionStore', 'resetSessionStore', 'v16@0:8'],
+  ['-', 'FBAPISessionStore', 'completedLoginWithProfile:userStorageServerKey:httpCookies:actingViewerInfo:delegatePageViewerInfo:underlyingAccountUser:analyticsClaim:', 'v72@0:8@16@24@32@40@48@56@64'],
+  ['-', 'FBAPISessionStore', 'completedSwitchProfileWithProfile:userStorageServerKey:httpCookies:actingViewerInfo:delegatePageViewerInfo:underlyingAccountUser:analyticsClaim:didLogin:', 'v76@0:8@16@24@32@40@48@56@64B72'],
+  ['-', 'FBAPISessionLoginUUIDManager', 'doesLoginUUIDMatchUserDefaults:', 'B24@0:8@16'],
+  ['-', 'FBAPISessionLoginUUIDManager', 'persistLoginUUIDToUserDefaults:', 'v24@0:8@16'],
+  ['-', 'FBAPISessionLoginUUIDManager', 'clearLoginUUIDFromUserDefaults', 'v16@0:8'],
+  ['-', 'FBLogoutViewController', 'initWithAccessToken:logoutReason:logoutSource:session:logoutSuccessfulBlock:', '@56@0:8@16@24Q32@40@?48'],
+  ['-', 'FBLogoutViewController', 'initWithAccessToken:logoutReason:logoutSource:session:logoutSuccessfulBlock:targetProfileName:targetProfilePicUrl:', '@72@0:8@16@24Q32@40@?48@56@64'],
+  ['-', 'FBAppSessionLoginHelper', 'performSwitchUserWithContext:', 'v24@0:8@16'],
+  ['-', 'FBAppSessionLoginHelper', 'queryUserSwitchWithContext:horizontalSwitchLoggingData:userSession:', 'v40@0:8@16@24@32'],
+  ['-', 'FBAppSessionLoginHelper', 'loginUserWithProfileSwitchParameters:didReactivateCachedUserSession:', 'v28@0:8@16B24'],
+  ['-', 'FBAppSessionLoginHelper', 'loginUserWithMetaAccount:metaToken:profileID:profileToken:claim:didReactivateCachedUserSession:', 'v60@0:8@16@24@32@40@48B56'],
+  ['-', 'FBAppSessionLoginHelper', 'loginNewlyRegisteredUser:nonce:ssoServerRequestId:', 'v40@0:8@16@24@32'],
+];
+
+const facebookMainMethods = [
+  ['-', 'FBLegacyAppSessionController', '_handleInvalidAccessToken:', 'v24@0:8@16'],
+];
+
+const sharedAuthUtilsMethods = [
+  ['+', 'LSAuthStorageUtils', 'isMissingExpectedUUIDInUserDefaults:', 'B20@0:8B16'],
+];
+
+function checkIvars(label, classMap, ivarSpecs) {
+  for (const [cls, ivar, expectedType] of ivarSpecs) {
+    assert.ok(tweakSrc.includes(`"${ivar}"`), `Tweak.m missing ivar ref ${ivar}`);
+    const c = classMap.get(cls);
+    assert.ok(c, `[${label}] Class ${cls} missing`);
+    assert.equal(c.ivars.get(ivar), expectedType, `[${label}] Ivar ${cls}.${ivar} type mismatch`);
+  }
+}
+
+function checkMethods(label, classMap, specs, verifiedSels) {
+  for (const [kind, cls, sel, expectedEncoding] of specs) {
+    const c = classMap.get(cls);
+    assert.ok(c, `[${label}] Class ${cls} missing`);
+    const table = kind === '+' ? c.classMethods : c.methods;
+    assert.equal(table.get(sel), expectedEncoding, `[${label}] Method ${kind}[${cls} ${sel}] encoding mismatch`);
+    verifiedSels.add(sel);
+  }
+}
+
+const verifiedSels = new Set();
+let totalMethodChecks = 0;
+
+// 1) Verify Messenger 591 IPA
+const msgr = extractEntries(MESSENGER_IPA, [
+  ['Payload/Messenger.app/Frameworks/LightSpeedCore.framework/LightSpeedCore', 'LightSpeedCore'],
+  ['Payload/Messenger.app/Frameworks/LightSpeedEngine.framework/LightSpeedEngine', 'LightSpeedEngine'],
+]);
+try {
+  const core = parseObjCIndex(msgr.outPaths.LightSpeedCore);
+  const engine = parseObjCIndex(msgr.outPaths.LightSpeedEngine);
+
+  checkIvars('Messenger/LightSpeedCore', core.classes, sharedChatIvars);
+  const msgrCoreSpecs = [...sharedChatMethods, ...sharedFXMethods, ...sharedAuthUtilsMethods, ...messengerOnlyMethods];
+  const msgrEngineSpecs = [...sharedLSEngineMethods, ...sharedFBKeychainMethods];
+  checkMethods('Messenger/LightSpeedCore', core.classes, msgrCoreSpecs, verifiedSels);
+  checkMethods('Messenger/LightSpeedEngine', engine.classes, msgrEngineSpecs, verifiedSels);
+  totalMethodChecks += msgrCoreSpecs.length + msgrEngineSpecs.length;
+
+  for (const notif of ['MCINetworkAccessTokenInvalidNotification', 'MCINetworkMQTTInvalidSessionNotification']) {
+    assert.ok(engine.latin1.includes(notif), `Messenger missing notification ${notif}`);
+    assert.ok(tweakSrc.includes(`@"${notif}"`), `Tweak.m missing notification ${notif}`);
+  }
+} finally {
+  fs.rmSync(msgr.tmpDir, { recursive: true, force: true });
+}
+
+// 2) Verify Facebook 588.1.0 IPA
+const fb = extractEntries(FACEBOOK_IPA, [
+  ['Payload/Facebook.app/Facebook', 'Facebook'],
+  ['Payload/Facebook.app/Frameworks/FBSharedFramework.framework/FBSharedFramework', 'FBSharedFramework'],
+  ['Payload/Facebook.app/Frameworks/FBCameraFramework.framework/FBCameraFramework', 'FBCameraFramework'],
+]);
+try {
+  const mainBin = parseObjCIndex(fb.outPaths.Facebook);
+  const shared = parseObjCIndex(fb.outPaths.FBSharedFramework);
+  const camera = parseObjCIndex(fb.outPaths.FBCameraFramework);
+
+  checkIvars('Facebook/FBCameraFramework', camera.classes, sharedChatIvars);
+  const fbCameraSpecs = [...sharedChatMethods, ...sharedAuthUtilsMethods];
+  const fbSharedSpecs = [...sharedFXMethods, ...sharedLSEngineMethods, ...sharedFBKeychainMethods, ...facebookSessionMethods];
+  checkMethods('Facebook/FBCameraFramework', camera.classes, fbCameraSpecs, verifiedSels);
+  checkMethods('Facebook/FBSharedFramework', shared.classes, fbSharedSpecs, verifiedSels);
+  checkMethods('Facebook/Facebook', mainBin.classes, facebookMainMethods, verifiedSels);
+  totalMethodChecks += fbCameraSpecs.length + fbSharedSpecs.length + facebookMainMethods.length;
+
+  for (const notif of [
+    'MCINetworkAccessTokenInvalidNotification',
+    'MCINetworkMQTTInvalidSessionNotification',
+    'FBInvalidAccessTokenErrorNotification',
+  ]) {
+    assert.ok(shared.latin1.includes(notif), `Facebook FBSharedFramework missing notification ${notif}`);
+    assert.ok(tweakSrc.includes(`@"${notif}"`), `Tweak.m missing notification ${notif}`);
+  }
+} finally {
+  fs.rmSync(fb.tmpDir, { recursive: true, force: true });
+}
+
+// 3) Assert every hooked selector in Tweak.m is accounted for
+const foundationSels = new Set(['postNotification:', 'postNotificationName:object:userInfo:']);
+const hookRe = /SRLReplace(?:Class)?Method\([^,]+,\s*"([^"]+)"/g;
+let m;
+let hookCount = 0;
+while ((m = hookRe.exec(tweakSrc)) !== null) {
+  hookCount++;
+  assert.ok(
+    verifiedSels.has(m[1]) || foundationSels.has(m[1]),
+    `Hooked selector "${m[1]}" in Tweak.m is not in verified method specs`
+  );
+}
+assert.ok(hookCount >= 61, `Expected >= 61 direct hook registrations, found ${hookCount}`);
+
+console.log(
+  `PASS: Verified ${sharedChatIvars.length}x2 ivars, ${totalMethodChecks} ObjC method/ABI checks, 3 notification names, and ${hookCount}+1 hooks across BOTH ${path.basename(MESSENGER_IPA)} and ${path.basename(FACEBOOK_IPA)}`
+);

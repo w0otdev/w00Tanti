@@ -1,0 +1,28 @@
+name: Build SilentReadLatest.dylib
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'Tweak.m'
+      - 'Makefile'
+      - '.github/workflows/build.yml'
+
+jobs:
+  build-ios-arm64:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build SilentReadLatest.dylib (arm64, iOS 15.1+)
+        run: |
+          make
+          file build/SilentReadLatest.dylib
+          otool -L build/SilentReadLatest.dylib
+          codesign -dv --verbose=2 build/SilentReadLatest.dylib
+
+      - name: Upload dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SilentReadLatest-arm64
+          path: build/SilentReadLatest.dylib
