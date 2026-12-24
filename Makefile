@@ -46,10 +46,10 @@ LAYOUT_CFLAGS := -arch $(ARCH) \
 
 LAYOUT_LDFLAGS := -dynamiclib \
                   -install_name "$(LAYOUT_INST)" \
+                  -framework CoreGraphics \
                   -framework Foundation \
                   -framework QuartzCore \
-                  -framework UIKit \
-                  -lobjc
+                  -framework UIKit
 
 .PHONY: all clean
 

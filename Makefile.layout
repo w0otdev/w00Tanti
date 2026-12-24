@@ -7,5 +7,5 @@ $(TARGET): W00TLayout.m Makefile.layout
 	xcrun --sdk iphoneos clang -arch arm64 -isysroot "$(SDK)" -miphoneos-version-min=15.1 \
 		-fobjc-arc -fblocks -O2 -Wall -Wextra -Wno-cast-function-type -fvisibility=hidden -dynamiclib \
 		-install_name @executable_path/Frameworks/W00TLayout.dylib \
-		-framework Foundation -framework UIKit -framework QuartzCore -lobjc -o $@ $<
+		-framework CoreGraphics -framework Foundation -framework UIKit -framework QuartzCore -o $@ $<
 	codesign -f -s - $@
