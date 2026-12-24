@@ -460,6 +460,17 @@ const layoutFacebook591Methods = [
   ['-', 'FBTabBarAndContentView', 'setIsTabBarFloating:animated:', 'v24@0:8B16B20'],
   ['-', 'FBTabBarAndContentView', 'isTabBarFloating', 'B16@0:8'],
   ['-', 'FBTabBarAndContentView', 'tabBarContainerView', '@16@0:8'],
+  ['-', 'CKBloksView', 'layoutSubviews', 'v16@0:8'],
+  ['-', 'FBProfileViewController', 'viewDidLayoutSubviews', 'v16@0:8'],
+  ['-', 'FBComponentCollectionViewFlowLayoutDelegate', 'collectionView:layout:sizeForItemAtIndexPath:', '{CGSize=dd}40@0:8@16@24@32'],
+  ['-', 'FBComponentCollectionViewDataSource', 'collectionView:layout:sizeForItemAtIndexPath:', '{CGSize=dd}40@0:8@16@24@32'],
+  ['-', 'CKCollectionComponentDataSource', 'collectionView:layout:sizeForItemAtIndexPath:', '{CGSize=dd}40@0:8@16@24@32'],
+];
+
+const layoutFacebook591Ivars = [
+  ['FBRichTextView', '_attributedString', '@"NSAttributedString"'],
+  ['CKBloksView', '_contentView', '@"UIView"'],
+  ['FBProfileViewController', '_headerHeightConstraint', '@"NSLayoutConstraint"'],
 ];
 
 function checkIvars(label, classMap, ivarSpecs) {
@@ -555,7 +566,21 @@ let layoutHookCount = 0;
     const pvShared = parseObjCIndex(fbpv.outPaths.FBSharedFramework);
     checkMethods('Facebook-PV/FBSharedFramework', pvShared.classes, layoutFacebook591Methods, verifiedSels);
     totalMethodChecks += layoutFacebook591Methods.length;
-    assert.ok(pvShared.classes.has('FBTabBarFloatableContainerView'), 'Facebook-PV missing FBTabBarFloatableContainerView');
+    for (const [cls, ivar, expectedType] of layoutFacebook591Ivars) {
+      assert.ok(layoutSrc.includes(`"${ivar}"`), `W00TLayout.m missing ivar ref ${ivar}`);
+      const c = pvShared.classes.get(cls);
+      assert.ok(c, `[Facebook-PV/FBSharedFramework] Class ${cls} missing`);
+      assert.equal(c.ivars.get(ivar), expectedType, `[Facebook-PV/FBSharedFramework] Ivar ${cls}.${ivar} type mismatch`);
+    }
+    for (const requiredClass of [
+      'FBTabBarFloatableContainerView',
+      'FBNetworkImageView',
+      'FBWebImageView',
+      'BKBloksFlexboxCornerShapeView',
+    ]) {
+      assert.ok(pvShared.classes.has(requiredClass), `Facebook-PV missing ${requiredClass}`);
+    }
+    assert.ok(pvShared.exports.has('_METAOverrideLiquidGlassSetEnabled'), 'Facebook-PV missing _METAOverrideLiquidGlassSetEnabled');
 
     const expectedExports = [
       ['_ios_profile_first_impression_2026', 0x084an, [[0, 0x084a0000n], [1, 0x084a0002n], [2, 0x084a0004n], [3, 0x084a0005n], [4, 0x084a0008n]]],
@@ -563,7 +588,9 @@ let layoutHookCount = 0;
       ['_ios_profile_new_cover_photo_edit_2026', 0x08f6n, [[0, 0x08f60000n]]],
       ['_fb_ios_profile_bug_fixes_2026', 0x07e4n, [[1, 0x07e40001n], [9, 0x07e40013n]]],
       ['_ios_profile_highlights_tray_refresh_26_h1', 0x0915n, [[0, 0x09150000n], [1, 0x09150001n], [2, 0x09150002n]]],
-      ['_fbios_navigation_floating_tab_bar', 0x02bcn, [[0, 0x02bc0000n]]],
+      ['_ios_profile_canvas', 0x0940n, [[0, 0x09400000n], [2, 0x09400002n], [3, 0x09400003n], [5, 0x09400005n], [6, 0x09400007n]]],
+      ['_fbios_liquid_glass_sessionless', 0x0b9cn, [[0, 0x0b9c0000n], [1, 0x0b9c0001n]]],
+      ['_fbios_navigation_floating_tab_bar', 0x02bcn, [[0, 0x02bc0000n], [57, 0x02bc0090n], [59, 0x02bc0094n]]],
     ];
     for (const [sym, cfgId, checks] of expectedExports) {
       const vm = pvShared.exports.get(sym);
@@ -584,8 +611,13 @@ let layoutHookCount = 0;
       layoutHookCount++;
       assert.ok(verifiedSels.has(lm[1]), `Hooked selector "${lm[1]}" in W00TLayout.m not verified`);
     }
-    layoutHookCount += 2; // profileMediaComponentSize: + layoutSubviews
-    assert.equal(layoutHookCount, 14, `Expected 14 hooks in W00TLayout.m, found ${layoutHookCount}`);
+    const sizeHookRe = /replaceMethodChecked\(NSClassFromString\(@"([^"]+)"\),\s*sizeSel,\s*sizeEnc/g;
+    while (sizeHookRe.exec(layoutSrc) !== null) {
+      layoutHookCount++;
+      assert.ok(verifiedSels.has('collectionView:layout:sizeForItemAtIndexPath:'), 'sizeForItemAtIndexPath: not verified');
+    }
+    layoutHookCount += 2; // profileMediaComponentSize: + FBTabBarAndContentView layoutSubviews
+    assert.equal(layoutHookCount, 19, `Expected 19 hooks in W00TLayout.m, found ${layoutHookCount}`);
   } finally {
     if (fbpv.tmpDir) fs.rmSync(fbpv.tmpDir, { recursive: true, force: true });
   }
@@ -594,7 +626,7 @@ let layoutHookCount = 0;
 // 4) Assert every hooked selector across BOTH Tweak.m and w00tanti.m is accounted for
 if (LAYOUT_ONLY) {
   console.log(
-    `PASS: Verified ${totalMethodChecks} ObjC method/ABI checks, 6 MC export structs (15 keys), and ${layoutHookCount} W00TLayout hooks against ${path.basename(FACEBOOK_PV_IPA)}`
+    `PASS: Verified ${totalMethodChecks} ObjC method/ABI checks, ${layoutFacebook591Ivars.length} ivars, 8 MC export structs (24 keys), and ${layoutHookCount} W00TLayout hooks against ${path.basename(FACEBOOK_PV_IPA)}`
   );
   process.exit(0);
 }
