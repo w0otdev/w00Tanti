@@ -12,6 +12,7 @@ const MESSENGER_IPA = process.argv[2] || 'c:\\Users\\w00t\\Downloads\\AyuGram De
 const FACEBOOK_IPA = process.argv[3] || 'c:\\Users\\w00t\\Downloads\\Facebook_588.1.0_MaxFB_v1.0.85.ipa';
 const BASE_DIR = path.resolve(path.dirname(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1')));
 const TWEAK_PATH = path.join(BASE_DIR, 'Tweak.m');
+const ANTI_PATH = path.join(BASE_DIR, 'w00tanti.m');
 const MAKEFILE_PATH = path.join(BASE_DIR, 'Makefile');
 
 function readCStr(buf, off, maxLen = 1024) {
@@ -188,14 +189,19 @@ function parseObjCIndex(binPath) {
 }
 
 const tweakSrc = fs.readFileSync(TWEAK_PATH, 'utf8');
+const antiSrc = fs.readFileSync(ANTI_PATH, 'utf8');
 const makefileSrc = fs.readFileSync(MAKEFILE_PATH, 'utf8');
-assert.ok(makefileSrc.includes('-framework Security'), 'Makefile must link -framework Security');
+assert.ok(makefileSrc.includes('-framework Security'), 'Makefile must link -framework Security for w00tanti.dylib');
 assert.ok(makefileSrc.includes('-framework CoreFoundation'), 'Makefile must link -framework CoreFoundation');
 assert.ok(makefileSrc.includes('-framework CoreGraphics'), 'Makefile must link -framework CoreGraphics');
 assert.ok(makefileSrc.includes('-framework QuartzCore'), 'Makefile must link -framework QuartzCore');
+assert.ok(makefileSrc.includes('ANTI_NAME    := w00tanti.dylib'), 'Makefile must build w00tanti.dylib');
 assert.ok(tweakSrc.includes('#import <QuartzCore/QuartzCore.h>'), 'Tweak.m must import QuartzCore.h');
-assert.ok(tweakSrc.includes('#import <Security/Security.h>'), 'Tweak.m must import Security.h');
-assert.ok(tweakSrc.includes('#import <CoreFoundation/CoreFoundation.h>'), 'Tweak.m must import CoreFoundation.h');
+assert.ok(!tweakSrc.includes('#import <Security/Security.h>'), 'Tweak.m should not import Security.h after split');
+assert.ok(!tweakSrc.includes('MCINetworkAccessTokenInvalidNotification'), 'Tweak.m should not contain anti-kick code after split');
+assert.ok(antiSrc.includes('#import <Security/Security.h>'), 'w00tanti.m must import Security.h');
+assert.ok(antiSrc.includes('#import <CoreFoundation/CoreFoundation.h>'), 'w00tanti.m must import CoreFoundation.h');
+assert.ok(!antiSrc.includes('MSGMessageListViewController'), 'w00tanti.m should stay free of chat UI hooks');
 
 const initSel =
   'initWithMailbox:threadQueryKey:threadModel:threadEntryPoint:participants:threadTheme:' +
@@ -417,7 +423,7 @@ try {
 
   for (const notif of ['MCINetworkAccessTokenInvalidNotification', 'MCINetworkMQTTInvalidSessionNotification']) {
     assert.ok(engine.latin1.includes(notif), `Messenger missing notification ${notif}`);
-    assert.ok(tweakSrc.includes(`@"${notif}"`), `Tweak.m missing notification ${notif}`);
+    assert.ok(antiSrc.includes(`@"${notif}"`), `w00tanti.m missing notification ${notif}`);
   }
 } finally {
   fs.rmSync(msgr.tmpDir, { recursive: true, force: true });
@@ -448,26 +454,32 @@ try {
     'FBInvalidAccessTokenErrorNotification',
   ]) {
     assert.ok(shared.latin1.includes(notif), `Facebook FBSharedFramework missing notification ${notif}`);
-    assert.ok(tweakSrc.includes(`@"${notif}"`), `Tweak.m missing notification ${notif}`);
+    assert.ok(antiSrc.includes(`@"${notif}"`), `w00tanti.m missing notification ${notif}`);
   }
 } finally {
   fs.rmSync(fb.tmpDir, { recursive: true, force: true });
 }
 
-// 3) Assert every hooked selector in Tweak.m is accounted for
+// 3) Assert every hooked selector across BOTH Tweak.m and w00tanti.m is accounted for
 const foundationSels = new Set(['postNotification:', 'postNotificationName:object:userInfo:']);
 const hookRe = /SRLReplace(?:Class)?Method\([^,]+,\s*"([^"]+)"/g;
 let m;
-let hookCount = 0;
+let tweakHookCount = 0;
+let antiHookCount = 0;
 while ((m = hookRe.exec(tweakSrc)) !== null) {
-  hookCount++;
+  tweakHookCount++;
+  assert.ok(verifiedSels.has(m[1]), `Hooked selector "${m[1]}" in Tweak.m is not in verified method specs`);
+}
+while ((m = hookRe.exec(antiSrc)) !== null) {
+  antiHookCount++;
   assert.ok(
     verifiedSels.has(m[1]) || foundationSels.has(m[1]),
-    `Hooked selector "${m[1]}" in Tweak.m is not in verified method specs`
+    `Hooked selector "${m[1]}" in w00tanti.m is not in verified method specs`
   );
 }
-assert.ok(hookCount >= 71, `Expected >= 71 direct hook registrations, found ${hookCount}`);
+assert.ok(tweakHookCount >= 24, `Expected >= 24 chat/UI hooks in Tweak.m, found ${tweakHookCount}`);
+assert.ok(antiHookCount >= 47, `Expected >= 47 anti-kick hooks in w00tanti.m, found ${antiHookCount}`);
 
 console.log(
-  `PASS: Verified ${sharedChatIvars.length}x2 ivars, ${totalMethodChecks} ObjC method/ABI checks, 3 notification names, and ${hookCount}+1 hooks across BOTH ${path.basename(MESSENGER_IPA)} and ${path.basename(FACEBOOK_IPA)}`
+  `PASS: Verified ${sharedChatIvars.length}x2 ivars, ${totalMethodChecks} ObjC method/ABI checks, 3 notification names, ${tweakHookCount} W00TW34K hooks + ${antiHookCount} w00tanti hooks across BOTH ${path.basename(MESSENGER_IPA)} and ${path.basename(FACEBOOK_IPA)}`
 );
