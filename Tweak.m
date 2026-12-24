@@ -1171,10 +1171,16 @@ static void hook_mdsNavBarLayoutSubviews(id self, SEL _cmd) {
 }
 
 static NSHashTable *SRLVisibleThreads;
+static NSUInteger SRLAccentRevision;
+static char SRLThreadRevisionKey, SRLComposerRevisionKey, SRLSendStyleKey;
 static void hook_threadVCViewWillAppear(id self, SEL _cmd, BOOL animated) {
     gOrigThreadVCViewWillAppear(self, _cmd, animated);
     if (!SRLVisibleThreads) SRLVisibleThreads = [[NSHashTable weakObjectsHashTable] retain];
     [SRLVisibleThreads addObject:self];
+    if ([objc_getAssociatedObject(self, &SRLThreadRevisionKey) unsignedIntegerValue] != SRLAccentRevision) {
+        objc_setAssociatedObject(self, &SRLThreadRevisionKey, @(SRLAccentRevision), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        SRLReapplyChatThemeForVC(self);
+    }
     SRLApplyFullscreenHeaderForThreadVC(self);
 }
 
@@ -1452,6 +1458,7 @@ static void SRLClearComposerBar(UIView *bar) {
 }
 
 static NSHashTable *SRLComposers;
+static void SRLRefreshComposerAccent(id controller);
 static char SRLBackdropRequested;
 static void (*gComposerLayout)(id, SEL);
 static void (*gComposerStackLayout)(id, SEL);
@@ -1461,6 +1468,8 @@ static void SRLComposerLayout(id controller, SEL cmd) {
     if (!bar) return;
     if (!SRLComposers) SRLComposers = [[NSHashTable weakObjectsHashTable] retain];
     if (![SRLComposers containsObject:controller]) [SRLComposers addObject:controller];
+    if ([objc_getAssociatedObject(controller, &SRLComposerRevisionKey) unsignedIntegerValue] != SRLAccentRevision)
+        SRLRefreshComposerAccent(controller);
     SEL hide = sel_registerName("setComposerBackgroundHidden:");
     if (!objc_getAssociatedObject(bar, &SRLBackdropRequested) && [controller respondsToSelector:hide]) {
         objc_setAssociatedObject(bar, &SRLBackdropRequested, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -1477,37 +1486,94 @@ static void SRLComposerStackLayout(id bar, SEL cmd) {
 static VoidObjIMP gComposerDidChange = NULL;
 static void SRLComposerDidChange(id controller, SEL cmd, id input);
 
-static uint32_t (*SRLOriginalPaletteAccent)(id, SEL, NSInteger);
-static uint32_t SRLPaletteAccent(id palette, SEL cmd, NSInteger option);
+static id (*SRLNativeThreadPalette)(id, SEL);
+static id SRLThreadPalette(id theme, SEL cmd);
 static NSInteger SRLSelectedAccent(void);
 static UIColor *SRLAccentColor(NSInteger row);
 static id (*SRLNativeButtonTint)(id, SEL, id);
 static id (*SRLNativeSendFill)(id, SEL, NSInteger);
 static id (*SRLNativeSendInk)(id, SEL, NSInteger);
+static void (*SRLNativeIconUpdate)(id, SEL, id, id, id);
+static void (*SRLNativeSendUpdate)(id, SEL, id, NSInteger);
 
-static UIColor *SRLComposerAccent(id native) {
-    if (![native isKindOfClass:UIColor.class] || CGColorGetAlpha([native CGColor]) == 0) return nil;
+// Never infer a default theme from its RGB value or from the last open chat.
+static BOOL SRLUsesDefaultChrome(id theme) {
+    if (![theme isKindOfClass:objc_getClass("LSThreadTheme")]) return NO;
+    Ivar flag = class_getInstanceVariable(object_getClass(theme), "_defaultChromeAccentEligible");
+    if (!flag || strcmp(ivar_getTypeEncoding(flag), "B")) return NO;
+    BOOL eligible = NO;
+    memcpy(&eligible, (const uint8_t *)theme + ivar_getOffset(flag), sizeof(eligible));
+    SEL custom = sel_registerName("hasCustomizedBackground");
+    return eligible && [theme respondsToSelector:custom] &&
+        !((BOOL (*)(id, SEL))objc_msgSend)(theme, custom);
+}
+
+static NSInteger SRLComposerAccentRow(id controller) {
     NSInteger row = SRLSelectedAccent();
+    SEL getTheme = sel_registerName("threadTheme");
+    if (row < 0 || ![controller respondsToSelector:getTheme]) return -1;
+    id theme = ((id (*)(id, SEL))objc_msgSend)(controller, getTheme);
+    return SRLUsesDefaultChrome(theme) ? row : -1;
+}
+
+static void SRLUpdateComposerIcon(id self, SEL cmd, id button, id accent, id gradient) {
+    if (NSThread.isMainThread && (!accent || [accent isKindOfClass:UIColor.class])) {
+        for (id controller in SRLComposers.allObjects) {
+            Ivar iv = class_getInstanceVariable(object_getClass(controller), "_gradientIconMasker");
+            if (!iv || ivar_getTypeEncoding(iv)[0] != '@' || object_getIvar(controller, iv) != self) continue;
+            NSInteger row = SRLComposerAccentRow(controller);
+            if (row >= 0) {
+                accent = SRLAccentColor(row);
+                gradient = nil;
+            }
+            break;
+        }
+    }
+    SRLNativeIconUpdate(self, cmd, button, accent, gradient);
+}
+
+static void SRLUpdateSendButton(id self, SEL cmd, id button, NSInteger style) {
+    if (button && button == SRLComposerSubview(self, "_sendButton"))
+        objc_setAssociatedObject(button, &SRLSendStyleKey, @(style), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    SRLNativeSendUpdate(self, cmd, button, style);
+}
+
+static void SRLRefreshComposerAccent(id controller) {
+    // Mark before invoking UIKit: the refresh can synchronously trigger layout.
+    objc_setAssociatedObject(controller, &SRLComposerRevisionKey, @(SRLAccentRevision), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    SEL refresh = sel_registerName("_updateBarButtonsItemColors");
+    if ([controller respondsToSelector:refresh])
+        ((void (*)(id, SEL))objc_msgSend)(controller, refresh);
+    UIView *send = SRLComposerSubview(controller, "_sendButton");
+    NSNumber *style = send ? objc_getAssociatedObject(send, &SRLSendStyleKey) : nil;
+    if (style && SRLNativeSendUpdate)
+        SRLNativeSendUpdate(controller, sel_registerName("_updateSendBarButton:withStyle:"), send, style.integerValue);
+}
+
+static UIColor *SRLComposerAccent(id controller, id native) {
+    if (![native isKindOfClass:UIColor.class] || CGColorGetAlpha([native CGColor]) == 0) return nil;
+    NSInteger row = SRLComposerAccentRow(controller);
     return row < 0 ? nil : SRLAccentColor(row);
 }
 
 static id SRLButtonTint(id self, SEL cmd, id button) {
     id native = SRLNativeButtonTint(self, cmd, button);
     if (button == SRLComposerSubview(self, "_sendButton")) return native;
-    return SRLComposerAccent(native) ?: native;
+    return SRLComposerAccent(self, native) ?: native;
 }
 
 static id SRLSendFill(id self, SEL cmd, NSInteger style) {
     id native = SRLNativeSendFill(self, cmd, style);
-    return SRLComposerAccent(native) ?: native;
+    return SRLComposerAccent(self, native) ?: native;
 }
 
 static id SRLSendInk(id self, SEL cmd, NSInteger style) {
     id native = SRLNativeSendInk(self, cmd, style);
-    if (!SRLNativeSendFill || !SRLComposerAccent(native)) return native;
-    UIColor *fill = SRLComposerAccent(SRLNativeSendFill(self,
+    UIColor *accent = SRLComposerAccent(self, native);
+    if (!SRLNativeSendFill || !accent) return native;
+    UIColor *fill = SRLComposerAccent(self, SRLNativeSendFill(self,
         sel_registerName("_sendBarButtonBackgroundColorForStyle:"), style));
-    if (!fill) return native;
+    if (!fill) return accent;
     CGFloat r = 0, g = 0, b = 0;
     if (![fill getRed:&r green:&g blue:&b alpha:NULL]) return native;
     return (0.299*r + 0.587*g + 0.114*b > 0.55) ? UIColor.blackColor : UIColor.whiteColor;
@@ -1523,22 +1589,24 @@ static void SRLInstallComposerColor(Class cls, const char *name, const char *enc
         SRLReplaceMethod(cls, name, replacement, original);
 }
 
+static void SRLInstallLocalPinFallback(void);
 static void SRLInstallHooksIfReady(void) {
     os_unfair_lock_lock(&gInstallLock);
+    SRLInstallLocalPinFallback();
     Class composer = objc_getClass("LSComposerViewController");
+    SRLInstallComposerColor(objc_getClass("LSComposerGradientIconMasker"),
+                            "_updateButton:accentColor:gradientImage:", "v40@0:8@16@24@32",
+                            (IMP)SRLUpdateComposerIcon, (void **)&SRLNativeIconUpdate);
+    SRLInstallComposerColor(composer, "_updateSendBarButton:withStyle:", "v32@0:8@16q24",
+                            (IMP)SRLUpdateSendButton, (void **)&SRLNativeSendUpdate);
     SRLInstallComposerColor(composer, "_getTintColorForButton:", "@24@0:8@16",
                             (IMP)SRLButtonTint, (void **)&SRLNativeButtonTint);
     SRLInstallComposerColor(composer, "_sendBarButtonBackgroundColorForStyle:", "@24@0:8q16",
                             (IMP)SRLSendFill, (void **)&SRLNativeSendFill);
     SRLInstallComposerColor(composer, "_sendBarButtonTintColorForStyle:", "@24@0:8q16",
                             (IMP)SRLSendInk, (void **)&SRLNativeSendInk);
-    if (!SRLOriginalPaletteAccent) {
-        Class palette = objc_getClass("MDSAccentPalette");
-        Method getter = class_getInstanceMethod(palette, sel_registerName("accentColorForThemeOption:"));
-        if (getter && !strcmp(method_getTypeEncoding(getter), "I24@0:8q16"))
-            SRLReplaceMethod(palette, "accentColorForThemeOption:", (IMP)SRLPaletteAccent,
-                             (void **)&SRLOriginalPaletteAccent);
-    }
+    SRLInstallComposerColor(objc_getClass("LSThreadTheme"), "_eligibleAccentPalette", "@16@0:8",
+                            (IMP)SRLThreadPalette, (void **)&SRLNativeThreadPalette);
     if (!gComposerLayout) {
         Class controller = objc_getClass("LSComposerViewController");
         Method layout = class_getInstanceMethod(controller, @selector(viewDidLayoutSubviews));
@@ -1595,14 +1663,30 @@ static NSInteger SRLSelectedAccent(void) {
     return value > 0 && value <= SRLAccentCount ? value - 1 : -1;
 }
 
-// Messenger resolves accent RGB separately from bubble, text and gradient
-// colors. Leave its original high byte and light/dark option handling intact.
-static uint32_t SRLPaletteAccent(id palette, SEL cmd, NSInteger option) {
-    uint32_t native = SRLOriginalPaletteAccent(palette, cmd, option);
+// Copy a default thread's palette instead of mutating a shared palette.
+static id SRLThreadPalette(id theme, SEL cmd) {
+    id native = SRLNativeThreadPalette(theme, cmd);
     NSInteger row = SRLSelectedAccent();
-    if (row < 0 || [NSBundle.mainBundle.executablePath.lastPathComponent isEqualToString:@"Facebook"])
+    if (!native || row < 0 || !SRLUsesDefaultChrome(theme) ||
+        [NSBundle.mainBundle.executablePath.lastPathComponent isEqualToString:@"Facebook"])
         return native;
-    return (native & 0xff000000u) | SRLAccents[row].rgb;
+    Class cls = objc_getClass("MDSAccentPalette");
+    SEL init = sel_registerName("initWithBubbleColor:bubbleTextColor:lightAccentColor:darkAccentColor:");
+    Method ctor = class_getInstanceMethod(cls, init);
+    if (object_getClass(native) != cls || !ctor || strcmp(method_getTypeEncoding(ctor), "@32@0:8I16I20I24I28"))
+        return native;
+    const char *names[] = {"bubbleColor", "bubbleTextColor", "lightAccentColor", "darkAccentColor"};
+    uint32_t colors[4];
+    for (int i = 0; i < 4; ++i) {
+        SEL sel = sel_registerName(names[i]);
+        Method getter = class_getInstanceMethod(cls, sel);
+        if (!getter || strcmp(method_getTypeEncoding(getter), "I16@0:8")) return native;
+        colors[i] = ((uint32_t (*)(id, SEL))objc_msgSend)(native, sel);
+        if (i >= 2) colors[i] = (colors[i] & 0xff000000u) | SRLAccents[row].rgb;
+    }
+    id copy = ((id (*)(id, SEL, uint32_t, uint32_t, uint32_t, uint32_t))objc_msgSend)(
+        [cls alloc], init, colors[0], colors[1], colors[2], colors[3]);
+    return [copy autorelease] ?: native;
 }
 
 static void SRLApplyAccent(UIWindow *window) {
@@ -1719,14 +1803,15 @@ static BOOL SRLHasThemeTitle(UIView *view) {
     if ([NSBundle.mainBundle.executablePath.lastPathComponent isEqualToString:@"Facebook"]) {
         SRLApplyAccent(self.view.window);
     } else {
+        SRLAccentRevision++;
         for (UIViewController *thread in SRLVisibleThreads.allObjects) {
-            if (thread.viewIfLoaded.window) SRLReapplyChatThemeForVC(thread);
+            if (!thread.viewIfLoaded.window) continue;
+            objc_setAssociatedObject(thread, &SRLThreadRevisionKey, @(SRLAccentRevision), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            SRLReapplyChatThemeForVC(thread);
         }
         for (UIViewController *controller in SRLComposers.allObjects) {
             if (!controller.viewIfLoaded.window) continue;
-            SEL refresh = sel_registerName("_updateBarButtonsItemColors");
-            if ([controller respondsToSelector:refresh])
-                ((void (*)(id, SEL))objc_msgSend)(controller, refresh);
+            SRLRefreshComposerAccent(controller);
             [controller.view setNeedsLayout];
         }
     }
@@ -1757,6 +1842,71 @@ static void SRLAttachAccentPicker(UIWindow *window) {
 
 // Messenger-only local shortcuts, independent of the server's pinned threads.
 static NSString * const SRLPinsKey = @"SRLLocalPins_v1";
+static char SRLPinRequestKey;
+static void (*SRLNativePinRow)(id, SEL, id, id, id, int64_t, int64_t, double, id);
+static void (*SRLNativePinLimit)(id, SEL, id, id);
+
+// Remember only the row involved in a user-initiated Pin action. Let Messenger
+// handle its normal pin, cancellation and completion callbacks unchanged.
+static void SRLPinInboxRow(id cls, SEL cmd, id mailbox, id row, id coordinator,
+                           int64_t target, int64_t unit, double delay, id completion) {
+    SEL keySel = sel_registerName("threadKey");
+    SEL nameSel = sel_registerName("threadName");
+    Method keyMethod = class_getInstanceMethod(object_getClass(row), keySel);
+    Method nameMethod = class_getInstanceMethod(object_getClass(row), nameSel);
+    if (coordinator) objc_setAssociatedObject(coordinator, &SRLPinRequestKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (coordinator && keyMethod && !strcmp(method_getTypeEncoding(keyMethod), "q16@0:8")) {
+        int64_t key = ((int64_t (*)(id, SEL))objc_msgSend)(row, keySel);
+        id name = nameMethod && !strcmp(method_getTypeEncoding(nameMethod), "@16@0:8")
+            ? ((id (*)(id, SEL))objc_msgSend)(row, nameSel) : nil;
+        if (key > 0) {
+            NSDictionary *request = @{@"id": @(key).stringValue,
+                @"name": [name isKindOfClass:NSString.class] ? name : @""};
+            objc_setAssociatedObject(coordinator, &SRLPinRequestKey, request, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                if (objc_getAssociatedObject(coordinator, &SRLPinRequestKey) == request)
+                    objc_setAssociatedObject(coordinator, &SRLPinRequestKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            });
+        }
+    }
+    SRLNativePinRow(cls, cmd, mailbox, row, coordinator, target, unit, delay, completion);
+}
+
+static void SRLPinLimit(id cls, SEL cmd, id coordinator, id handler) {
+    NSDictionary *request = coordinator ? [[objc_getAssociatedObject(coordinator, &SRLPinRequestKey) retain] autorelease] : nil;
+    if (request) objc_setAssociatedObject(coordinator, &SRLPinRequestKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+    // Messenger 591 normally attaches this callback to its limit alert's
+    // cancel action. Complete that path without presenting any UI.
+    void (^dismiss)(UIAlertAction *) = handler;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSString *key = request[@"id"];
+        if (key.length) {
+            NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+            NSMutableArray *pins = [NSMutableArray arrayWithArray:[defaults arrayForKey:SRLPinsKey] ?: @[]];
+            if (![[pins valueForKey:@"id"] containsObject:key]) {
+                NSString *name = [request[@"name"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+                [pins insertObject:@{@"id":key, @"name":name.length ? name : key} atIndex:0];
+                [defaults setObject:pins forKey:SRLPinsKey];
+            }
+        }
+        if (dismiss) dismiss([UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]);
+    });
+}
+
+static void SRLInstallLocalPinFallback(void) {
+    if (SRLNativePinRow && SRLNativePinLimit) return;
+    Class meta = object_getClass(objc_getClass("MSGThreadListActionFavoriteActionHandler"));
+    if (!meta) return;
+    const char *row = "handleWithMailbox:inboxRow:navigationCoordinator:clickTarget:unitType:delay:actionCompletion:";
+    const char *limit = "presentTooManyThreadsAlertViewWithNavigationCoordinator:handler:";
+    Method a = class_getInstanceMethod(meta, sel_registerName(row));
+    Method b = class_getInstanceMethod(meta, sel_registerName(limit));
+    if (!a || !b || strcmp(method_getTypeEncoding(a), "v72@0:8@16@24@32q40q48d56@?64") ||
+        strcmp(method_getTypeEncoding(b), "v32@0:8@16@?24")) return;
+    if (!SRLNativePinLimit) SRLReplaceMethod(meta, limit, (IMP)SRLPinLimit, (void **)&SRLNativePinLimit);
+    if (!SRLNativePinRow) SRLReplaceMethod(meta, row, (IMP)SRLPinInboxRow, (void **)&SRLNativePinRow);
+}
 static char SRLPinGestureKey;
 
 // Read only the visible sticker artwork, never the full cell or chat window.
