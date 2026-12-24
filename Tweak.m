@@ -6,6 +6,7 @@
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
+#import <string.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <dlfcn.h>
@@ -1169,8 +1170,11 @@ static void hook_mdsNavBarLayoutSubviews(id self, SEL _cmd) {
     }
 }
 
+static NSHashTable *SRLVisibleThreads;
 static void hook_threadVCViewWillAppear(id self, SEL _cmd, BOOL animated) {
     gOrigThreadVCViewWillAppear(self, _cmd, animated);
+    if (!SRLVisibleThreads) SRLVisibleThreads = [[NSHashTable weakObjectsHashTable] retain];
+    [SRLVisibleThreads addObject:self];
     SRLApplyFullscreenHeaderForThreadVC(self);
 }
 
@@ -1180,6 +1184,7 @@ static void hook_threadVCViewDidLayout(id self, SEL _cmd) {
 }
 
 static void hook_threadVCViewWillDisappear(id self, SEL _cmd, BOOL animated) {
+    [SRLVisibleThreads removeObject:self];
     gOrigThreadVCViewWillDisappear(self, _cmd, animated);
     SRLChatThemeState *st = SRLGetChatThemeState(self);
     if (!st || !st->savedNavBarBlurState || ![self isKindOfClass:[UIViewController class]]) return;
@@ -1415,11 +1420,82 @@ static void SRLInstallChatHooksLocked(void) {
     SRLReplaceMethod(titleViewCls, "tintColorDidChange", (IMP)hook_titleViewTintDidChange, (void **)&gOrigTitleViewTintDidChange);
 }
 
+// Messenger 591: the field decoration is separate from the editable text,
+// and the composer bar has its own blur above the keyboard backdrop.
+static UIView *SRLComposerSubview(id owner, const char *name) {
+    if (!owner) return nil;
+    Ivar iv = class_getInstanceVariable(object_getClass(owner), name);
+    if (!iv || ivar_getTypeEncoding(iv)[0] != '@') return nil;
+    id value = object_getIvar(owner, iv);
+    return [value isKindOfClass:UIView.class] ? value : nil;
+}
+
+static void SRLClearComposerFill(UIView *view) {
+    if (!view) return;
+    if (view.opaque) view.opaque = NO;
+    if (view.backgroundColor && CGColorGetAlpha(view.backgroundColor.CGColor) > 0)
+        view.backgroundColor = UIColor.clearColor;
+}
+
+static void SRLClearComposerBar(UIView *bar) {
+    if (!bar) return;
+    SRLClearComposerFill(bar);
+    SRLClearComposerFill(SRLComposerSubview(bar, "_composerStackView"));
+    SRLClearComposerFill(SRLComposerSubview(bar, "_composerBarStackView"));
+    SRLClearComposerFill(SRLComposerSubview(bar, "_composerBarCapsuleView"));
+    UIView *blur = SRLComposerSubview(bar, "_composerBarBlurBackgroundView");
+    if (blur && blur.alpha != 0) blur.alpha = 0;
+    UIView *input = SRLComposerSubview(bar, "_textView");
+    SRLClearComposerFill(input);
+    UIView *stack = SRLComposerSubview(bar, "_textViewWithButtonsStackView");
+    SRLClearComposerFill(stack);
+    UIView *field = SRLComposerSubview(stack, "_backgroundContainerView");
+    if (field && input && ![input isDescendantOfView:field] && field.alpha != 0)
+        field.alpha = 0;
+}
+
+static void (*gComposerLayout)(id, SEL);
+static void (*gComposerStackLayout)(id, SEL);
+static void SRLComposerLayout(id controller, SEL cmd) {
+    gComposerLayout(controller, cmd);
+    UIView *bar = SRLComposerSubview(controller, "_composerView");
+    SRLClearComposerBar(bar);
+    UIView *input = SRLComposerSubview(controller, "_textView");
+    UIView *field = SRLComposerSubview(controller, "_inputBackgroundContainerView");
+    if (field && input && ![input isDescendantOfView:field] && field.alpha != 0)
+        field.alpha = 0;
+}
+
+static void SRLComposerStackLayout(id bar, SEL cmd) {
+    gComposerStackLayout(bar, cmd);
+    SRLClearComposerBar(bar);
+}
+
 static VoidObjIMP gComposerDidChange = NULL;
 static void SRLComposerDidChange(id controller, SEL cmd, id input);
 
+static uint32_t (*SRLOriginalPaletteAccent)(id, SEL, NSInteger);
+static uint32_t SRLPaletteAccent(id palette, SEL cmd, NSInteger option);
+
 static void SRLInstallHooksIfReady(void) {
     os_unfair_lock_lock(&gInstallLock);
+    if (!SRLOriginalPaletteAccent) {
+        Class palette = objc_getClass("MDSAccentPalette");
+        Method getter = class_getInstanceMethod(palette, sel_registerName("accentColorForThemeOption:"));
+        if (getter && !strcmp(method_getTypeEncoding(getter), "I24@0:8q16"))
+            SRLReplaceMethod(palette, "accentColorForThemeOption:", (IMP)SRLPaletteAccent,
+                             (void **)&SRLOriginalPaletteAccent);
+    }
+    if (!gComposerLayout) {
+        Class controller = objc_getClass("LSComposerViewController");
+        Method layout = class_getInstanceMethod(controller, @selector(viewDidLayoutSubviews));
+        // Do not replace an inherited UIKit implementation on other versions.
+        if (layout && layout != class_getInstanceMethod(class_getSuperclass(controller), @selector(viewDidLayoutSubviews)))
+            SRLReplaceMethod(controller, "viewDidLayoutSubviews", (IMP)SRLComposerLayout, (void **)&gComposerLayout);
+    }
+    if (!gComposerStackLayout)
+        SRLReplaceMethod(objc_getClass("LSComposerView"), "composerComponentStackViewDidLayoutSubviews",
+                         (IMP)SRLComposerStackLayout, (void **)&gComposerStackLayout);
     if (!gComposerDidChange)
         SRLReplaceMethod(objc_getClass("LSComposerViewController"), "textViewDidChange:",
                          (IMP)SRLComposerDidChange, (void **)&gComposerDidChange);
@@ -1466,8 +1542,19 @@ static NSInteger SRLSelectedAccent(void) {
     return value > 0 && value <= SRLAccentCount ? value - 1 : -1;
 }
 
+// Messenger resolves accent RGB separately from bubble, text and gradient
+// colors. Leave its original high byte and light/dark option handling intact.
+static uint32_t SRLPaletteAccent(id palette, SEL cmd, NSInteger option) {
+    uint32_t native = SRLOriginalPaletteAccent(palette, cmd, option);
+    NSInteger row = SRLSelectedAccent();
+    if (row < 0 || [NSBundle.mainBundle.executablePath.lastPathComponent isEqualToString:@"Facebook"])
+        return native;
+    return (native & 0xff000000u) | SRLAccents[row].rgb;
+}
+
 static void SRLApplyAccent(UIWindow *window) {
     if (!window) return;
+    if (![NSBundle.mainBundle.executablePath.lastPathComponent isEqualToString:@"Facebook"]) return;
     NSInteger row = SRLSelectedAccent();
     UIColor *original = objc_getAssociatedObject(window, &SRLOriginalTintKey);
     if (row >= 0) {
@@ -1525,13 +1612,20 @@ static BOOL SRLHasThemeTitle(UIView *view) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"Chủ đề của ứng dụng";
-    // The reference keeps the selection checkmark blue even for Cherry Red.
-    self.tableView.tintColor = SRLAccentColor(0);
-    self.navigationController.navigationBar.tintColor = SRLAccentColor(0);
+    [self updateSelectionTint];
     self.tableView.rowHeight = MAX(46, [UIFont preferredFontForTextStyle:UIFontTextStyleBody].lineHeight + 20);
     self.navigationItem.rightBarButtonItem = [[[UIBarButtonItem alloc]
         initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(closePicker)] autorelease];
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"accent"];
+}
+
+- (void)updateSelectionTint {
+    NSInteger row = SRLSelectedAccent();
+    UIColor *color = row < 0 ? UIColor.systemBlueColor : SRLAccentColor(row);
+    if (row >= 0 && SRLAccents[row].rgb == 0xFFFFFF &&
+        self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleLight) color = UIColor.labelColor;
+    self.tableView.tintColor = color;
+    self.navigationController.navigationBar.tintColor = color;
 }
 
 - (void)closePicker {
@@ -1568,7 +1662,14 @@ static BOOL SRLHasThemeTitle(UIView *view) {
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)path {
     [[NSUserDefaults standardUserDefaults] setInteger:path.row forKey:SRLAccentKey];
-    SRLApplyAccent(self.view.window);
+    [self updateSelectionTint];
+    if ([NSBundle.mainBundle.executablePath.lastPathComponent isEqualToString:@"Facebook"]) {
+        SRLApplyAccent(self.view.window);
+    } else {
+        for (UIViewController *thread in SRLVisibleThreads.allObjects) {
+            if (thread.viewIfLoaded.window) SRLReapplyChatThemeForVC(thread);
+        }
+    }
     [tableView reloadData];
 }
 @end
@@ -1941,7 +2042,6 @@ static void SRLAttachLocalPicker(UIWindow *window) {
         return;
     }
     if (!window || window.windowLevel != UIWindowLevelNormal || !window.rootViewController) return;
-    SRLApplyAccent(window);
     if (objc_getAssociatedObject(window, &SRLPinGestureKey)) return;
     UILongPressGestureRecognizer *press = [[UILongPressGestureRecognizer alloc]
         initWithTarget:SRLLocalPins.class action:@selector(show:)];
@@ -1987,12 +2087,56 @@ static void SRLFinishCaret(UITextView *input) {
     objc_setAssociatedObject(input, &SRLCaretViewKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
-static char SRLTypedTextKey, SRLGlyphViewsKey;
+static char SRLTypedTextKey, SRLGlyphViewsKey, SRLGlyphMaskKey;
+
+// Cut the animated glyphs out of the text canvas only. The composer's
+// translucent material, the caret and the animated labels remain separate.
+static BOOL SRLUpdateGlyphMask(UITextView *input) {
+    NSArray *views = objc_getAssociatedObject(input, &SRLGlyphViewsKey);
+    CAShapeLayer *mask = objc_getAssociatedObject(input, &SRLGlyphMaskKey);
+    UIView *canvas = nil;
+    for (UIView *child in input.subviews) {
+        if (mask && child.layer.mask == mask) { canvas = child; break; }
+        if ([NSStringFromClass(child.class) containsString:@"TextLayoutCanvasView"])
+            canvas = child;
+    }
+    if (!views.count) {
+        if (mask && canvas.layer.mask == mask) canvas.layer.mask = nil;
+        objc_setAssociatedObject(input, &SRLGlyphMaskKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return NO;
+    }
+    // An opaque text view can supply its own exact fill. Never guess from
+    // ancestors, which can sit behind a separate tinted composer bubble.
+    UIColor *ownFill = [input.backgroundColor resolvedColorWithTraitCollection:input.traitCollection];
+    if (!mask && ownFill && CGColorGetAlpha(ownFill.CGColor) == 1.0) {
+        for (UIView *v in views) v.backgroundColor = ownFill;
+        return YES;
+    }
+    if (!canvas || CGRectIsEmpty(canvas.bounds) || (canvas.layer.mask && canvas.layer.mask != mask) ||
+        (canvas.backgroundColor && CGColorGetAlpha(canvas.backgroundColor.CGColor) > 0)) return NO;
+    if (!mask) {
+        mask = [CAShapeLayer layer];
+        mask.fillRule = kCAFillRuleEvenOdd;
+        objc_setAssociatedObject(input, &SRLGlyphMaskKey, mask, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    UIBezierPath *path = [UIBezierPath bezierPathWithRect:canvas.bounds];
+    for (UIView *v in views)
+        [path appendPath:[UIBezierPath bezierPathWithRect:[v convertRect:v.bounds toView:canvas]]];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    mask.bounds = canvas.bounds;
+    mask.position = CGPointMake(CGRectGetMidX(canvas.bounds), CGRectGetMidY(canvas.bounds));
+    mask.path = path.CGPath;
+    canvas.layer.mask = mask;
+    [CATransaction commit];
+    return YES;
+}
 
 static void SRLClearGlyphs(UITextView *input) {
     NSArray *views = objc_getAssociatedObject(input, &SRLGlyphViewsKey);
     for (UIView *v in [[views copy] autorelease]) [v removeFromSuperview];
     objc_setAssociatedObject(input, &SRLGlyphViewsKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    SRLUpdateGlyphMask(input);
 }
 
 static void SRLRevealTypedGlyphs(UITextView *input, CGRect caret) {
@@ -2011,12 +2155,6 @@ static void SRLRevealTypedGlyphs(UITextView *input, CGRect caret) {
     if (count > 16 || count > end) return;
     if (!count && [text characterAtIndex:end-1] == [before characterAtIndex:end-1]) return;
     NSRange added = [text rangeOfComposedCharacterSequencesForRange:NSMakeRange(end-MAX(count,1), MAX(count,1))];
-    UIColor *fill = nil;
-    for (UIView *v = input; v; v = v.superview) {
-        UIColor *color = [v.backgroundColor resolvedColorWithTraitCollection:input.traitCollection];
-        if (color && CGColorGetAlpha(color.CGColor) > 0.99) { fill = color; break; }
-    }
-    if (!fill) fill = UIColor.secondarySystemBackgroundColor;
     NSMutableArray *views = objc_getAssociatedObject(input, &SRLGlyphViewsKey);
     if (!views) {
         views = [NSMutableArray array];
@@ -2042,19 +2180,29 @@ static void SRLRevealTypedGlyphs(UITextView *input, CGRect caret) {
             }
             if (CGRectIsEmpty(rect) || CGRectIsInfinite(rect) || !CGRectIntersectsRect(input.bounds, rect)) return;
             UIView *cover = [[[UIView alloc] initWithFrame:rect] autorelease];
-            cover.backgroundColor = fill;
+            cover.backgroundColor = UIColor.clearColor;
+            cover.opaque = NO;
             cover.userInteractionEnabled = NO;
             cover.accessibilityElementsHidden = YES;
             UILabel *letter = [[[UILabel alloc] initWithFrame:cover.bounds] autorelease];
             letter.font = input.font;
             letter.textColor = input.textColor ?: UIColor.labelColor;
-            letter.attributedText = [input.textStorage attributedSubstringFromRange:range];
+            NSMutableAttributedString *glyph = [[[input.textStorage attributedSubstringFromRange:range] mutableCopy] autorelease];
+            [glyph removeAttribute:NSBackgroundColorAttributeName range:NSMakeRange(0, glyph.length)];
+            letter.attributedText = glyph;
+            letter.backgroundColor = UIColor.clearColor;
+            letter.opaque = NO;
             letter.lineBreakMode = NSLineBreakByClipping;
             letter.alpha = 0;
             letter.transform = CGAffineTransformMakeTranslation(0, 5);
             [cover addSubview:letter];
             [input addSubview:cover];
             [views addObject:cover];
+            if (!SRLUpdateGlyphMask(input)) {
+                [views removeObjectIdenticalTo:cover];
+                [cover removeFromSuperview];
+                return;
+            }
             [UIView animateWithDuration:0.20 delay:0 options:UIViewAnimationOptionCurveEaseOut |
                 UIViewAnimationOptionAllowUserInteraction animations:^{
                     letter.alpha = 1;
@@ -2062,6 +2210,7 @@ static void SRLRevealTypedGlyphs(UITextView *input, CGRect caret) {
                 } completion:^(BOOL finished) {
                     [cover removeFromSuperview];
                     [views removeObjectIdenticalTo:cover];
+                    SRLUpdateGlyphMask(input);
                 }];
         }];
 }
