@@ -1,11 +1,11 @@
-name: Build W00TW34K & w00tanti dylibs
+name: Build W00TW34K dylib
 
 on:
   workflow_dispatch:
   push:
     paths:
       - 'Tweak.m'
-      - 'w00tanti.m'
+
       - 'Makefile'
       - '.github/workflows/build.yml'
 
@@ -15,10 +15,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build W00TW34K.dylib & w00tanti.dylib (arm64, iOS 15.1+)
+      - name: Build W00TW34K.dylib (arm64, iOS 15.1+)
         run: |
-          make
-          for d in build/W00TW34K.dylib build/w00tanti.dylib; do
+          make build/W00TW34K.dylib
+          for d in build/W00TW34K.dylib; do
             echo "=== $d ==="
             file "$d"
             otool -L "$d"
@@ -31,8 +31,3 @@ jobs:
           name: W00TW34K-arm64
           path: build/W00TW34K.dylib
 
-      - name: Upload w00tanti artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: w00tanti-arm64
-          path: build/w00tanti.dylib
