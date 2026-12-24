@@ -1415,8 +1415,14 @@ static void SRLInstallChatHooksLocked(void) {
     SRLReplaceMethod(titleViewCls, "tintColorDidChange", (IMP)hook_titleViewTintDidChange, (void **)&gOrigTitleViewTintDidChange);
 }
 
+static VoidObjIMP gComposerDidChange = NULL;
+static void SRLComposerDidChange(id controller, SEL cmd, id input);
+
 static void SRLInstallHooksIfReady(void) {
     os_unfair_lock_lock(&gInstallLock);
+    if (!gComposerDidChange)
+        SRLReplaceMethod(objc_getClass("LSComposerViewController"), "textViewDidChange:",
+                         (IMP)SRLComposerDidChange, (void **)&gComposerDidChange);
     if (!gChatInstalled) SRLInstallChatHooksLocked();
     os_unfair_lock_unlock(&gInstallLock);
 }
@@ -1461,6 +1467,7 @@ static NSInteger SRLSelectedAccent(void) {
 }
 
 static void SRLApplyAccent(UIWindow *window) {
+    if (!window) return;
     NSInteger row = SRLSelectedAccent();
     UIColor *original = objc_getAssociatedObject(window, &SRLOriginalTintKey);
     if (row >= 0) {
@@ -1591,7 +1598,76 @@ static void SRLAttachAccentPicker(UIWindow *window) {
 static NSString * const SRLPinsKey = @"SRLLocalPins_v1";
 static char SRLPinGestureKey;
 
-@interface SRLLocalPins : UITableViewController
+// Read only the visible sticker artwork, never the full cell or chat window.
+static void SRLCollectStickerArtwork(UIView *view, NSMutableArray *images) {
+    if (view.hidden || view.alpha < 0.01 || !view.window || images.count >= 100) return;
+    if ([view isKindOfClass:NSClassFromString(@"LSStickerPickerCollectionViewCell")] ||
+        [view isKindOfClass:NSClassFromString(@"MSGStickerListCell")]) {
+        Ivar iv = class_getInstanceVariable(view.class, "_imageView");
+        if (!iv || ivar_getTypeEncoding(iv)[0] != '@') return;
+        UIView *art = object_getIvar(view, iv);
+        if (![art isKindOfClass:UIView.class] || art.hidden || art.alpha < 0.01 ||
+            ![art isDescendantOfView:view] || CGRectIsEmpty(art.bounds) ||
+            art.bounds.size.width > 512 || art.bounds.size.height > 512) return;
+        CGRect visible = [art convertRect:art.bounds toView:view.window];
+        for (UIView *parent = art.superview; parent; parent = parent.superview) {
+            if (parent.hidden || parent.alpha < 0.01) return;
+            if (parent.clipsToBounds || parent == view.window)
+                visible = CGRectIntersection(visible, [parent convertRect:parent.bounds toView:view.window]);
+        }
+        if (CGRectIsEmpty(visible)) return;
+        UIImage *image = [art isKindOfClass:UIImageView.class] ? ((UIImageView *)art).image : nil;
+        if (!image) {
+            UIGraphicsBeginImageContextWithOptions(art.bounds.size, NO, 0);
+            BOOL drawn = [art drawViewHierarchyInRect:(CGRect){CGPointZero, art.bounds.size} afterScreenUpdates:NO];
+            if (drawn) image = UIGraphicsGetImageFromCurrentImageContext();
+            UIGraphicsEndImageContext();
+        }
+        if (image) [images addObject:image];
+        return;
+    }
+    for (UIView *child in view.subviews) SRLCollectStickerArtwork(child, images);
+}
+
+// Keep a bounded, opt-in collection only while the same picker is open.
+static char SRLStickerBatchKey;
+@interface SRLStickerBatch : NSObject
+@property(nonatomic, retain) NSMutableOrderedSet *artwork;
+@property(nonatomic, retain) NSHashTable *picker;
+@property(nonatomic, assign) NSUInteger misses;
+@property(nonatomic, assign) NSUInteger ticks;
+@end
+
+static UIView *SRLStickerGrid(UIView *view) {
+    if (view.hidden || view.alpha < 0.01) return nil;
+    if ([view isKindOfClass:NSClassFromString(@"LSStickerPickerPackCollectionView")]) return view;
+    for (UIView *child in view.subviews) {
+        UIView *grid = SRLStickerGrid(child);
+        if (grid) return grid;
+    }
+    return nil;
+}
+
+@implementation SRLStickerBatch
+- (void)dealloc {
+    [_artwork release];
+    [_picker release];
+    [super dealloc];
+}
+- (void)collect:(NSArray *)images {
+    for (UIImage *image in images) {
+        if (self.artwork.count >= 150) break;
+        NSData *png = UIImagePNGRepresentation(image);
+        if (png.length && png.length <= 512 * 1024) [self.artwork addObject:png];
+    }
+}
+@end
+
+@interface SRLLocalPins : UITableViewController <UIDocumentPickerDelegate>
+@property(nonatomic, retain) NSHashTable *stickerGrid;
+@property(nonatomic, assign) BOOL collectedBatch;
+@property(nonatomic, copy) NSArray *stickerImages;
+@property(nonatomic, retain) NSURL *stickerExportRoot;
 @property(nonatomic, copy) NSString *threadKey;
 @property(nonatomic, copy) NSString *threadName;
 @property(nonatomic, retain) NSMutableArray *pins;
@@ -1599,6 +1675,9 @@ static char SRLPinGestureKey;
 
 @implementation SRLLocalPins
 - (void)dealloc {
+    [_stickerImages release];
+    [_stickerGrid release];
+    [_stickerExportRoot release];
     [_threadKey release];
     [_threadName release];
     [_pins release];
@@ -1617,6 +1696,21 @@ static char SRLPinGestureKey;
     UIView *hit = [window hitTest:[press locationInView:window] withEvent:nil];
     UIViewController *thread = SRLFindThreadVCForView(hit);
     SRLLocalPins *list = [[[self alloc] initWithStyle:UITableViewStyleInsetGrouped] autorelease];
+    NSMutableArray *images = [NSMutableArray array];
+    UIView *grid = SRLStickerGrid(window);
+    SRLCollectStickerArtwork(grid ?: window, images);
+    if (grid) {
+        list.stickerGrid = [NSHashTable weakObjectsHashTable];
+        [list.stickerGrid addObject:grid];
+        SRLStickerBatch *batch = objc_getAssociatedObject(grid, &SRLStickerBatchKey);
+        if (batch) {
+            [batch collect:images];
+            [images setArray:batch.artwork.array];
+            list.collectedBatch = YES;
+            objc_setAssociatedObject(grid, &SRLStickerBatchKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    }
+    list.stickerImages = images;
     if (thread) {
         NSString *key = SRLThreadKeyStringForVC(thread);
         if (key.longLongValue > 0) {
@@ -1632,12 +1726,143 @@ static char SRLPinGestureKey;
     [super viewDidLoad];
     self.title = @"Ghim trên thiết bị";
     self.pins = [NSMutableArray arrayWithArray:[[NSUserDefaults standardUserDefaults] arrayForKey:SRLPinsKey] ?: @[]];
-    self.navigationItem.rightBarButtonItem = [[[UIBarButtonItem alloc]
+    // Keep the controls visible even when the selected accent is white.
+    self.navigationController.navigationBar.tintColor = SRLAccentColor(0);
+    UIBarButtonItem *done = [[[UIBarButtonItem alloc]
         initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(closePins)] autorelease];
+    UIBarButtonItem *palette = [[[UIBarButtonItem alloc]
+        initWithImage:[UIImage systemImageNamed:@"paintpalette"] style:UIBarButtonItemStylePlain
+        target:self action:@selector(showMessengerColors)] autorelease];
+    palette.accessibilityLabel = @"Đổi màu Messenger";
+    self.navigationItem.rightBarButtonItems = @[done, palette];
     if (self.threadKey && ![[self.pins valueForKey:@"id"] containsObject:self.threadKey])
         self.navigationItem.leftBarButtonItem = [[[UIBarButtonItem alloc]
             initWithBarButtonSystemItem:UIBarButtonSystemItemAdd target:self action:@selector(addPin)] autorelease];
     [self.tableView registerClass:UITableViewCell.class forCellReuseIdentifier:@"pin"];
+    if (self.stickerImages.count) {
+        UIButton *backup = [UIButton buttonWithType:UIButtonTypeSystem];
+        backup.frame = CGRectMake(0, 0, self.tableView.bounds.size.width, 52);
+        [backup setTitle:[NSString stringWithFormat:@"Lưu sticker (%lu)", (unsigned long)self.stickerImages.count]
+                forState:UIControlStateNormal];
+        [backup addTarget:self action:@selector(chooseStickerGroup) forControlEvents:UIControlEventTouchUpInside];
+        self.tableView.tableHeaderView = backup;
+    }
+}
+
+- (void)showMessengerColors {
+    SRLAccentPicker *picker = [[[SRLAccentPicker alloc] initWithStyle:UITableViewStyleInsetGrouped] autorelease];
+    UINavigationController *nav = [[[UINavigationController alloc] initWithRootViewController:picker] autorelease];
+    [self presentViewController:nav animated:YES completion:nil];
+}
+
+- (void)chooseStickerGroup {
+    UIAlertController *menu = [UIAlertController alertControllerWithTitle:@"Sao lưu sticker"
+        message:@"Chọn nhóm đang xem. Lưu ảnh PNG tĩnh vào thư mục riêng của tài khoản trong iCloud Drive. Ảnh không tự trở lại các tab Messenger."
+        preferredStyle:UIAlertControllerStyleAlert];
+    if (self.stickerGrid.anyObject && !self.collectedBatch) {
+        [menu addAction:[UIAlertAction actionWithTitle:@"Gom khi cuộn trong một tab (tối đa 150)"
+            style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+                UIView *grid = self.stickerGrid.anyObject;
+                if (!grid) return;
+                SRLStickerBatch *batch = [[[SRLStickerBatch alloc] init] autorelease];
+                batch.artwork = [NSMutableOrderedSet orderedSet];
+                batch.picker = self.stickerGrid;
+                [batch collect:self.stickerImages];
+                objc_setAssociatedObject(grid, &SRLStickerBatchKey, batch, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                [self closePins];
+                [NSTimer scheduledTimerWithTimeInterval:0.8 repeats:YES block:^(NSTimer *timer) {
+                    UIView *picker = batch.picker.anyObject;
+                    if (!picker || objc_getAssociatedObject(picker, &SRLStickerBatchKey) != batch) {
+                        [timer invalidate];
+                        return;
+                    }
+                    if (++batch.ticks >= 150) {
+                        [timer invalidate];
+                        return;
+                    }
+                    if (!picker.window || picker.hidden || UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
+                        if (++batch.misses >= 3) {
+                            objc_setAssociatedObject(picker, &SRLStickerBatchKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                            [timer invalidate];
+                        }
+                        return;
+                    }
+                    batch.misses = 0;
+                    NSMutableArray *visible = [NSMutableArray array];
+                    SRLCollectStickerArtwork(picker, visible);
+                    [batch collect:visible];
+                    if (batch.artwork.count >= 150) [timer invalidate];
+                }];
+            }]];
+    }
+    for (NSString *group in @[@"Yêu thích", @"Gần đây", @"Tự tạo"]) {
+        [menu addAction:[UIAlertAction actionWithTitle:group style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            [self exportStickerGroup:group];
+        }]];
+    }
+    [menu addAction:[UIAlertAction actionWithTitle:@"Hủy" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:menu animated:YES completion:nil];
+}
+
+- (void)clearStickerExport {
+    if (self.stickerExportRoot) {
+        [[NSFileManager defaultManager] removeItemAtURL:self.stickerExportRoot error:nil];
+        self.stickerExportRoot = nil;
+    }
+}
+
+- (void)exportStickerGroup:(NSString *)group {
+    if (self.stickerExportRoot) return;
+    NSURL *root = [[NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES]
+        URLByAppendingPathComponent:NSUUID.UUID.UUIDString isDirectory:YES];
+    self.stickerExportRoot = root;
+    NSDateFormatter *date = [[[NSDateFormatter alloc] init] autorelease];
+    date.dateFormat = @"yyyy-MM-dd HH-mm-ss";
+    NSString *name = [NSString stringWithFormat:@"%@ %@", group, [date stringFromDate:NSDate.date]];
+    NSURL *folder = [root URLByAppendingPathComponent:name isDirectory:YES];
+    self.tableView.tableHeaderView.userInteractionEnabled = NO;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            NSError *error = nil;
+            BOOL ok = [[NSFileManager defaultManager] createDirectoryAtURL:folder
+                withIntermediateDirectories:YES attributes:nil error:&error];
+            NSUInteger index = 0;
+            for (id image in self.stickerImages) {
+                if (!ok) break;
+                @autoreleasepool {
+                    NSString *file = [NSString stringWithFormat:@"%03lu.png", (unsigned long)++index];
+                    NSData *data = [image isKindOfClass:NSData.class] ? image : UIImagePNGRepresentation(image);
+                    ok = data.length && [data writeToURL:[folder URLByAppendingPathComponent:file]
+                        options:NSDataWritingAtomic error:&error];
+                }
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                self.tableView.tableHeaderView.userInteractionEnabled = YES;
+                if (!self.viewIfLoaded.window || !ok) {
+                    [self clearStickerExport];
+                    if (!self.viewIfLoaded.window) return;
+                    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Không thể lưu sticker"
+                        message:error.localizedDescription ?: @"Đợi ảnh tải xong rồi thử lại."
+                        preferredStyle:UIAlertControllerStyleAlert];
+                    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+                    [self presentViewController:alert animated:YES completion:nil];
+                    return;
+                }
+                UIDocumentPickerViewController *picker = [[[UIDocumentPickerViewController alloc]
+                    initForExportingURLs:@[folder] asCopy:YES] autorelease];
+                picker.delegate = self;
+                [self presentViewController:picker animated:YES completion:nil];
+            });
+        }
+    });
+}
+
+- (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)controller {
+    [self clearStickerExport];
+}
+
+- (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    [self clearStickerExport];
 }
 
 - (void)closePins {
@@ -1715,8 +1940,9 @@ static void SRLAttachLocalPicker(UIWindow *window) {
         SRLAttachAccentPicker(window);
         return;
     }
-    if (!window || window.windowLevel != UIWindowLevelNormal || !window.rootViewController ||
-        objc_getAssociatedObject(window, &SRLPinGestureKey)) return;
+    if (!window || window.windowLevel != UIWindowLevelNormal || !window.rootViewController) return;
+    SRLApplyAccent(window);
+    if (objc_getAssociatedObject(window, &SRLPinGestureKey)) return;
     UILongPressGestureRecognizer *press = [[UILongPressGestureRecognizer alloc]
         initWithTarget:SRLLocalPins.class action:@selector(show:)];
     press.numberOfTouchesRequired = 2;
@@ -1725,6 +1951,176 @@ static void SRLAttachLocalPicker(UIWindow *window) {
     [window addGestureRecognizer:press];
     objc_setAssociatedObject(window, &SRLPinGestureKey, press, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [press release];
+}
+
+static BOOL SRLIsComposerInput(UITextView *input) {
+    if (![input isKindOfClass:UITextView.class] || input.secureTextEntry) return NO;
+    if ([input.delegate isKindOfClass:NSClassFromString(@"LSComposerViewController")]) return YES;
+    for (UIView *v = input.superview; v; v = v.superview) {
+        if ([v isKindOfClass:NSClassFromString(@"LSComposerView")] ||
+            [v isKindOfClass:NSClassFromString(@"LSComposerTextViewStackView")]) return YES;
+    }
+    return SRLFindThreadVCForView(input) != nil;
+}
+
+static char SRLCaretRectKey, SRLCaretViewKey;
+
+static CGRect SRLCaretFrame(UITextView *input) {
+    UITextRange *selection = input.selectedTextRange;
+    if (!input.window || !input.isFirstResponder || !input.editable || input.secureTextEntry ||
+        !selection || !selection.empty || input.markedTextRange || UIAccessibilityIsReduceMotionEnabled())
+        return CGRectNull;
+    CGRect rect = [input caretRectForPosition:selection.end];
+    if (CGRectIsNull(rect) || CGRectIsInfinite(rect) || rect.size.height <= 0) return CGRectNull;
+    rect.size.width = MAX(1.5, rect.size.width);
+    return CGRectIntersectsRect(input.bounds, rect) ? rect : CGRectNull;
+}
+
+static void SRLFinishCaret(UITextView *input) {
+    UIView *cursor = objc_getAssociatedObject(input, &SRLCaretViewKey);
+    if (!cursor) return;
+    if (CGColorGetAlpha(input.tintColor.CGColor) == 0) {
+        input.tintColor = nil;
+        if (![input.tintColor isEqual:cursor.backgroundColor]) input.tintColor = cursor.backgroundColor;
+    }
+    [cursor removeFromSuperview];
+    objc_setAssociatedObject(input, &SRLCaretViewKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static char SRLTypedTextKey, SRLGlyphViewsKey;
+
+static void SRLClearGlyphs(UITextView *input) {
+    NSArray *views = objc_getAssociatedObject(input, &SRLGlyphViewsKey);
+    for (UIView *v in [[views copy] autorelease]) [v removeFromSuperview];
+    objc_setAssociatedObject(input, &SRLGlyphViewsKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static void SRLRevealTypedGlyphs(UITextView *input, CGRect caret) {
+    NSString *before = [[objc_getAssociatedObject(input, &SRLTypedTextKey) retain] autorelease];
+    NSString *text = input.text ?: @"";
+    if (!input.markedTextRange)
+        objc_setAssociatedObject(input, &SRLTypedTextKey, text, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    if (CGRectIsNull(caret) || !before || ![text hasPrefix:before]) SRLClearGlyphs(input);
+    if (CGRectIsNull(caret) || [text isEqualToString:before]) return;
+    NSUInteger end = input.selectedRange.location;
+    if (!end || end > text.length || text.length < before.length) return;
+    // A late delegate attachment may miss the begin-editing notification.
+    if (!before) before = [text stringByReplacingCharactersInRange:
+        [text rangeOfComposedCharacterSequenceAtIndex:end - 1] withString:@""];
+    NSUInteger count = text.length - before.length;
+    if (count > 16 || count > end) return;
+    if (!count && [text characterAtIndex:end-1] == [before characterAtIndex:end-1]) return;
+    NSRange added = [text rangeOfComposedCharacterSequencesForRange:NSMakeRange(end-MAX(count,1), MAX(count,1))];
+    UIColor *fill = nil;
+    for (UIView *v = input; v; v = v.superview) {
+        UIColor *color = [v.backgroundColor resolvedColorWithTraitCollection:input.traitCollection];
+        if (color && CGColorGetAlpha(color.CGColor) > 0.99) { fill = color; break; }
+    }
+    if (!fill) fill = UIColor.secondarySystemBackgroundColor;
+    NSMutableArray *views = objc_getAssociatedObject(input, &SRLGlyphViewsKey);
+    if (!views) {
+        views = [NSMutableArray array];
+        objc_setAssociatedObject(input, &SRLGlyphViewsKey, views, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    [text enumerateSubstringsInRange:added options:NSStringEnumerationByComposedCharacterSequences
+        usingBlock:^(NSString *part, NSRange range, NSRange enclosing, BOOL *stop) {
+            if (![part stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length ||
+                NSMaxRange(range) > input.textStorage.length ||
+                [input.textStorage attribute:NSAttachmentAttributeName atIndex:range.location effectiveRange:NULL]) return;
+            UITextPosition *a = [input positionFromPosition:input.beginningOfDocument offset:range.location];
+            UITextPosition *b = [input positionFromPosition:input.beginningOfDocument offset:NSMaxRange(range)];
+            if (!a || !b) return;
+            UITextRange *span = [input textRangeFromPosition:a toPosition:b];
+            if (!span) return;
+            CGRect rect = [input firstRectForRange:span];
+            if (CGRectIsEmpty(rect) || CGRectIsInfinite(rect)) {
+                CGRect left = [input caretRectForPosition:a], right = [input caretRectForPosition:b];
+                if (CGRectIsNull(left) || CGRectIsNull(right) || CGRectIsInfinite(left) ||
+                    CGRectIsInfinite(right) || fabs(left.origin.y - right.origin.y) > 1) return;
+                rect = CGRectMake(MIN(left.origin.x, right.origin.x), left.origin.y,
+                                  fabs(right.origin.x - left.origin.x), left.size.height);
+            }
+            if (CGRectIsEmpty(rect) || CGRectIsInfinite(rect) || !CGRectIntersectsRect(input.bounds, rect)) return;
+            UIView *cover = [[[UIView alloc] initWithFrame:rect] autorelease];
+            cover.backgroundColor = fill;
+            cover.userInteractionEnabled = NO;
+            cover.accessibilityElementsHidden = YES;
+            UILabel *letter = [[[UILabel alloc] initWithFrame:cover.bounds] autorelease];
+            letter.font = input.font;
+            letter.textColor = input.textColor ?: UIColor.labelColor;
+            letter.attributedText = [input.textStorage attributedSubstringFromRange:range];
+            letter.lineBreakMode = NSLineBreakByClipping;
+            letter.alpha = 0;
+            letter.transform = CGAffineTransformMakeTranslation(0, 5);
+            [cover addSubview:letter];
+            [input addSubview:cover];
+            [views addObject:cover];
+            [UIView animateWithDuration:0.20 delay:0 options:UIViewAnimationOptionCurveEaseOut |
+                UIViewAnimationOptionAllowUserInteraction animations:^{
+                    letter.alpha = 1;
+                    letter.transform = CGAffineTransformIdentity;
+                } completion:^(BOOL finished) {
+                    [cover removeFromSuperview];
+                    [views removeObjectIdenticalTo:cover];
+                }];
+        }];
+}
+
+static void SRLAnimateComposerEdit(UITextView *input) {
+    if (!input.isFirstResponder || input.secureTextEntry) return;
+    // Copy the value before replacing the association releases the previous box.
+    NSValue *box = objc_getAssociatedObject(input, &SRLCaretRectKey);
+    CGRect old = box ? box.CGRectValue : CGRectNull;
+    CGRect target = SRLCaretFrame(input);
+    SRLRevealTypedGlyphs(input, target);
+    objc_setAssociatedObject(input, &SRLCaretRectKey, CGRectIsNull(target) ? nil : [NSValue valueWithCGRect:target],
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    // Let UIKit handle wrapping, selection, composition and large jumps.
+    if (CGRectIsNull(old) || CGRectIsNull(target) || fabs(old.origin.y - target.origin.y) > 1 ||
+        fabs(old.origin.x - target.origin.x) > 100) {
+        SRLFinishCaret(input);
+        return;
+    }
+    if (CGRectEqualToRect(old, target)) return;
+    UIView *cursor = objc_getAssociatedObject(input, &SRLCaretViewKey);
+    if (!cursor) {
+        UIColor *color = input.tintColor;
+        if (!color || CGColorGetAlpha(color.CGColor) == 0) return;
+        cursor = [[[UIView alloc] initWithFrame:old] autorelease];
+        cursor.userInteractionEnabled = NO;
+        cursor.accessibilityElementsHidden = YES;
+        cursor.backgroundColor = color;
+        cursor.layer.cornerRadius = 0.8;
+        objc_setAssociatedObject(input, &SRLCaretViewKey, cursor, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [input addSubview:cursor];
+        input.tintColor = UIColor.clearColor;
+    }
+    [input bringSubviewToFront:cursor];
+    NSInteger generation = ++cursor.tag;
+    [UIView animateWithDuration:0.085 delay:0 options:UIViewAnimationOptionBeginFromCurrentState |
+        UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionCurveEaseOut animations:^{
+            cursor.frame = target;
+        } completion:^(BOOL finished) {
+            if (cursor.tag == generation && objc_getAssociatedObject(input, &SRLCaretViewKey) == cursor)
+                SRLFinishCaret(input);
+        }];
+}
+
+static char SRLComposerPendingKey;
+static void SRLQueueComposerEdit(UITextView *input) {
+    if (![input isKindOfClass:UITextView.class] || input.secureTextEntry ||
+        objc_getAssociatedObject(input, &SRLComposerPendingKey)) return;
+    objc_setAssociatedObject(input, &SRLComposerPendingKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        objc_setAssociatedObject(input, &SRLComposerPendingKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [input.superview layoutIfNeeded];
+        SRLAnimateComposerEdit(input);
+    });
+}
+
+static void SRLComposerDidChange(id controller, SEL cmd, id input) {
+    gComposerDidChange(controller, cmd, input);
+    SRLQueueComposerEdit(input);
 }
 
 __attribute__((constructor))
@@ -1736,6 +2132,25 @@ static void SRLInit(void) {
                 [NSBundle.mainBundle.executablePath.lastPathComponent isEqualToString:@"Messenger"] ||
                 objc_getClass("LSAppDelegate")) {
                 dispatch_async(dispatch_get_main_queue(), ^{
+                    [[NSNotificationCenter defaultCenter] addObserverForName:UITextViewTextDidBeginEditingNotification
+                        object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
+                            UITextView *input = note.object;
+                            if (!SRLIsComposerInput(input)) return;
+                            objc_setAssociatedObject(input, &SRLTypedTextKey, input.text ?: @"", OBJC_ASSOCIATION_COPY_NONATOMIC);
+                            SRLQueueComposerEdit(input);
+                        }];
+                    [[NSNotificationCenter defaultCenter] addObserverForName:UITextViewTextDidEndEditingNotification
+                        object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
+                            UITextView *input = note.object;
+                            SRLFinishCaret(input);
+                            SRLClearGlyphs(input);
+                            objc_setAssociatedObject(input, &SRLTypedTextKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                            objc_setAssociatedObject(input, &SRLCaretRectKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                        }];
+                    [[NSNotificationCenter defaultCenter] addObserverForName:UITextViewTextDidChangeNotification
+                        object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
+                            if (SRLIsComposerInput(note.object)) SRLQueueComposerEdit(note.object);
+                        }];
                     [[NSNotificationCenter defaultCenter] addObserverForName:UIWindowDidBecomeKeyNotification
                         object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
                             SRLAttachLocalPicker(note.object);

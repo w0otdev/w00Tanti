@@ -286,6 +286,7 @@ const sharedChatMethods = [
   ['-', 'MSGThreadViewController', 'viewWillDisappear:', 'v20@0:8B16'],
   ['-', 'MSGNavigationThreadViewTitleView', 'layoutSubviews', 'v16@0:8'],
   ['-', 'MSGNavigationThreadViewTitleView', 'tintColorDidChange', 'v16@0:8'],
+  ['-', 'LSComposerViewController', 'textViewDidChange:', 'v24@0:8@16'],
 ];
 
 const sharedFXMethods = [
@@ -494,7 +495,7 @@ while ((m = hookRe.exec(antiSrc)) !== null) {
     `Hooked selector "${m[1]}" in w00tanti.m is not in verified method specs`
   );
 }
-assert.ok(tweakHookCount >= 24, `Expected >= 24 chat/UI hooks in Tweak.m, found ${tweakHookCount}`);
+assert.ok(tweakHookCount >= 25, `Expected >= 25 chat/UI hooks in Tweak.m, found ${tweakHookCount}`);
 assert.ok(antiHookCount >= 58, `Expected >= 58 anti-kick hooks in w00tanti.m, found ${antiHookCount}`);
 
 console.log(
