@@ -20,6 +20,7 @@ LDFLAGS := -dynamiclib \
            -framework CoreFoundation \
            -framework CoreGraphics \
            -framework Foundation \
+           -framework QuartzCore \
            -framework Security \
            -framework UIKit \
            -lobjc

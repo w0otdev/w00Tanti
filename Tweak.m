@@ -4,6 +4,7 @@
 
 #import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
+#import <QuartzCore/QuartzCore.h>
 #import <Security/Security.h>
 #import <UIKit/UIKit.h>
 #import <objc/message.h>
@@ -34,11 +35,28 @@ static ptrdiff_t gBgViewForceUpdateOff = -1;
 static ptrdiff_t gThemeMgrCacheKeyOff = -1;
 static ptrdiff_t gThemeMgrNavBarSetOff = -1;
 static ptrdiff_t gMSGThreadThemeAppThemeOff = -1;
+static ptrdiff_t gNavChildBlurViewOff = -1;
+static ptrdiff_t gNavChildColorOverlayOff = -1;
+static ptrdiff_t gNavChildVC_Off = -1;
+static ptrdiff_t gNavChildHorizontalBarOff = -1;
+static ptrdiff_t gNavBarViewBackItemOff = -1;
+static ptrdiff_t gNavBarViewLeftStackOff = -1;
+static ptrdiff_t gNavBarViewRightStackOff = -1;
+static ptrdiff_t gNavBarViewCustomTitleOff = -1;
+static ptrdiff_t gNavBarViewTitleLabelOff = -1;
+static ptrdiff_t gTitleViewBackBtnOff = -1;
+static ptrdiff_t gTitleViewAvatarOff = -1;
+static ptrdiff_t gTitleViewTitleLblOff = -1;
+static ptrdiff_t gTitleViewSubtitleLblOff = -1;
+static ptrdiff_t gTitleViewSubtitleStackOff = -1;
+static ptrdiff_t gTitleViewBarBtnStackOff = -1;
 
 // Associated object keys (unique pointer addresses).
 static const void *kFocusStateKey = &kFocusStateKey;
 static const void *kLayoutForceBottomKey = &kLayoutForceBottomKey;
 static const void *kChatThemeStateKey = &kChatThemeStateKey;
+static const void *kSRLFullscreenNavItemKey = &kSRLFullscreenNavItemKey;
+static const void *kSRLNavBarHidBgKey = &kSRLNavBarHidBgKey;
 
 // Original IMP typedefs.
 typedef id (*InitMLVCIMP)(
@@ -99,12 +117,21 @@ static VoidObjIMP gOrigWillBeginDragging = NULL;
 static VoidObjIMP gOrigSetFirstLayoutAnchor = NULL;
 static VoidObjIMP gOrigShowThreadInstance = NULL;
 
-// Part 3: Per-chat light/dark theme toggle originals (Messenger LightSpeedCore + Facebook FBCameraFramework).
+// Part 3: Per-chat light/dark theme toggle + fullscreen header originals (Messenger LightSpeedCore + Facebook FBCameraFramework).
 static ApplyThemeUpdateIMP gOrigApplyThemeUpdate = NULL;
 static IntNoArgIMP gOrigThreadThemeKeyboardAppearance = NULL;
 static VoidNoArgIMP gOrigUpdateRightBarButtonItems = NULL;
 static VoidObjIMP gOrigForwardRightBarButtonViews = NULL;
 static VoidObjObjIMP gOrigSetRightBarButtonsToView = NULL;
+static VoidNoArgIMP gOrigNavChildViewDidLayout = NULL;
+static VoidBoolIMP gOrigNavChildSetBlurHidden = NULL;
+static VoidNoArgIMP gOrigNavChildRefreshStyle = NULL;
+static VoidNoArgIMP gOrigMDSNavBarLayoutSubviews = NULL;
+static VoidBoolIMP gOrigThreadVCViewWillAppear = NULL;
+static VoidNoArgIMP gOrigThreadVCViewDidLayout = NULL;
+static VoidBoolIMP gOrigThreadVCViewWillDisappear = NULL;
+static VoidNoArgIMP gOrigTitleViewLayoutSubviews = NULL;
+static VoidNoArgIMP gOrigTitleViewTintDidChange = NULL;
 
 // Part 2: Anti-session-kick originals (Foundation).
 static VoidObjIMP gOrigNCPostNote = NULL;
@@ -448,6 +475,7 @@ static BOOL gInApplyThemeReentry = NO;
 @class SRLChatThemeButton;
 static void SRLToggleChatThemeForVC(id vc);
 static void SRLResetChatThemeForVC(id vc);
+static void SRLApplyReadableShadowToView(UIView *view, BOOL isAvatar, UIColor *fgHint);
 
 @interface SRLChatThemeButton : UIButton {
 @public
@@ -513,6 +541,18 @@ static void SRLResetChatThemeForVC(id vc);
     SRLResetChatThemeForVC(vc);
 }
 
+- (void)tintColorDidChange {
+    [super tintColorDidChange];
+    SRLApplyReadableShadowToView(self, NO, self.tintColor);
+}
+
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    if (self.window) {
+        SRLApplyReadableShadowToView(self, NO, self.tintColor);
+    }
+}
+
 @end
 
 @interface SRLChatThemeState : NSObject {
@@ -520,6 +560,8 @@ static void SRLResetChatThemeForVC(id vc);
     SRLChatThemeButton *button;
     id lastOriginalAppTheme;
     BOOL currentlyDark;
+    BOOL savedNavBarBlurState;
+    BOOL prevNavBarBlurDisabled;
 }
 @end
 
@@ -679,20 +721,218 @@ static id SRLResolveMDSTheme(NSInteger mode, id fallbackAppTheme) {
     return fallbackAppTheme;
 }
 
-static UIColor *SRLFindSiblingTintColor(NSArray *views, UIView *skipBtn) {
+static CGFloat SRLColorLuminance(UIColor *color, UITraitCollection *traits) {
+    if (!color) return 1.0;
+    UIColor *resolved = traits ? [color resolvedColorWithTraitCollection:traits] : color;
+    CGFloat r = 0.0, g = 0.0, b = 0.0, a = 0.0;
+    if ([resolved getRed:&r green:&g blue:&b alpha:&a]) {
+        return 0.299 * r + 0.587 * g + 0.114 * b;
+    }
+    CGFloat w = 0.0;
+    if ([resolved getWhite:&w alpha:&a]) {
+        return w;
+    }
+    return 1.0;
+}
+
+static BOOL SRLIsDefaultSystemBlue(UIColor *color, UITraitCollection *traits) {
+    if (!color) return NO;
+    UIColor *c1 = traits ? [color resolvedColorWithTraitCollection:traits] : color;
+    UIColor *sys = traits ? [[UIColor systemBlueColor] resolvedColorWithTraitCollection:traits] : [UIColor systemBlueColor];
+    CGFloat r1 = 0.0, g1 = 0.0, b1 = 0.0, a1 = 0.0;
+    CGFloat r2 = 0.0, g2 = 0.0, b2 = 0.0, a2 = 0.0;
+    if (![c1 getRed:&r1 green:&g1 blue:&b1 alpha:&a1] ||
+        ![sys getRed:&r2 green:&g2 blue:&b2 alpha:&a2]) {
+        return NO;
+    }
+    return fabs(r1 - r2) < 0.02 && fabs(g1 - g2) < 0.02 && fabs(b1 - b2) < 0.02 && fabs(a1 - a2) < 0.02;
+}
+
+static void SRLApplyReadableShadowToView(UIView *view, BOOL isAvatar, UIColor *fgHint) {
+    if (!view || ![view isKindOfClass:[UIView class]]) return;
+    CALayer *layer = view.layer;
+    if (!layer) return;
+    // Never disable masksToBounds on a circular/masked view or avatar clipping breaks.
+    if (view.clipsToBounds && (layer.cornerRadius > 0.0 || layer.mask != nil)) {
+        return;
+    }
+    if (view.clipsToBounds) view.clipsToBounds = NO;
+    if (layer.masksToBounds) layer.masksToBounds = NO;
+
+    CGColorRef targetColor = NULL;
+    float targetOpacity = 0.0f;
+    CGFloat targetRadius = 0.0;
+    CGSize targetOffset = CGSizeZero;
+
+    if (isAvatar) {
+        targetColor = [UIColor blackColor].CGColor;
+        targetOpacity = 0.50f;
+        targetRadius = 3.5;
+        targetOffset = CGSizeMake(0.0, 1.5);
+    } else {
+        UIColor *fg = fgHint;
+        if (!fg && [view isKindOfClass:[UILabel class]]) {
+            UILabel *lbl = (UILabel *)view;
+            if (lbl.attributedText.length > 0) {
+                id attrColor = [lbl.attributedText attribute:NSForegroundColorAttributeName atIndex:0 effectiveRange:NULL];
+                if ([attrColor isKindOfClass:[UIColor class]]) {
+                    fg = (UIColor *)attrColor;
+                }
+            }
+            if (!fg) fg = lbl.textColor;
+        }
+        if (!fg) fg = view.tintColor;
+
+        CGFloat lum = SRLColorLuminance(fg, view.traitCollection);
+        if (lum < 0.42) {
+            // Subtle white halo keeps dark text/icons legible over dark message bubbles.
+            targetColor = [UIColor whiteColor].CGColor;
+            targetOpacity = 0.88f;
+            targetRadius = 3.5;
+            targetOffset = CGSizeZero;
+        } else {
+            targetColor = [UIColor blackColor].CGColor;
+            targetOpacity = 0.78f;
+            targetRadius = 3.0;
+            targetOffset = CGSizeMake(0.0, 1.0);
+        }
+    }
+
+    if (layer.shadowColor != NULL &&
+        CGColorEqualToColor(layer.shadowColor, targetColor) &&
+        fabsf(layer.shadowOpacity - targetOpacity) < 0.01f &&
+        fabs(layer.shadowRadius - targetRadius) < 0.01 &&
+        CGSizeEqualToSize(layer.shadowOffset, targetOffset)) {
+        return;
+    }
+
+    layer.shadowColor = targetColor;
+    layer.shadowOpacity = targetOpacity;
+    layer.shadowRadius = targetRadius;
+    layer.shadowOffset = targetOffset;
+}
+
+static void SRLApplyShadowToHeaderButtonTree(UIView *view, int depth) {
+    if (!view || depth > 4 || view.hidden) return;
+    if ([view isKindOfClass:[UIButton class]] ||
+        [view isKindOfClass:[UILabel class]] ||
+        [view isKindOfClass:[UIImageView class]]) {
+        SRLApplyReadableShadowToView(view, NO, nil);
+        return;
+    }
+    for (UIView *sub in view.subviews) {
+        SRLApplyShadowToHeaderButtonTree(sub, depth + 1);
+    }
+}
+
+static void SRLApplyShadowsToThreadTitleView(UIView *titleView) {
+    if (!titleView) return;
+    Class cls = objc_getClass("MSGNavigationThreadViewTitleView");
+    if (!cls || ![titleView isKindOfClass:cls]) return;
+
+    SRLApplyReadableShadowToView((UIView *)SRLReadObjIvar(titleView, gTitleViewBackBtnOff), NO, nil);
+    SRLApplyReadableShadowToView((UIView *)SRLReadObjIvar(titleView, gTitleViewAvatarOff), YES, nil);
+    SRLApplyReadableShadowToView((UIView *)SRLReadObjIvar(titleView, gTitleViewTitleLblOff), NO, nil);
+    SRLApplyReadableShadowToView((UIView *)SRLReadObjIvar(titleView, gTitleViewSubtitleLblOff), NO, nil);
+    SRLApplyShadowToHeaderButtonTree((UIView *)SRLReadObjIvar(titleView, gTitleViewSubtitleStackOff), 0);
+    SRLApplyShadowToHeaderButtonTree((UIView *)SRLReadObjIvar(titleView, gTitleViewBarBtnStackOff), 0);
+}
+
+static void SRLApplyShadowsToMDSNavBarView(UIView *barView) {
+    if (!barView) return;
+    Class cls = objc_getClass("MDSNavigationBarView");
+    if (!cls || ![barView isKindOfClass:cls]) return;
+
+    if (!barView.backgroundColor || !CGColorEqualToColor(barView.backgroundColor.CGColor, [UIColor clearColor].CGColor)) {
+        barView.backgroundColor = [UIColor clearColor];
+    }
+    if (barView.opaque) barView.opaque = NO;
+
+    SRLApplyShadowToHeaderButtonTree((UIView *)SRLReadObjIvar(barView, gNavBarViewBackItemOff), 0);
+    SRLApplyShadowToHeaderButtonTree((UIView *)SRLReadObjIvar(barView, gNavBarViewLeftStackOff), 0);
+    SRLApplyShadowToHeaderButtonTree((UIView *)SRLReadObjIvar(barView, gNavBarViewRightStackOff), 0);
+    SRLApplyReadableShadowToView((UIView *)SRLReadObjIvar(barView, gNavBarViewTitleLabelOff), NO, nil);
+
+    UIView *customTitle = (UIView *)SRLReadObjIvar(barView, gNavBarViewCustomTitleOff);
+    if (customTitle) {
+        Class titleViewCls = objc_getClass("MSGNavigationThreadViewTitleView");
+        if (titleViewCls && [customTitle isKindOfClass:titleViewCls]) {
+            SRLApplyShadowsToThreadTitleView(customTitle);
+        } else {
+            SRLApplyShadowToHeaderButtonTree(customTitle, 0);
+        }
+    }
+}
+
+static BOOL SRLIsThreadVC(id obj) {
+    if (!obj) return NO;
+    Class tvcCls = objc_getClass("MSGThreadViewController");
+    return tvcCls != Nil && [obj isKindOfClass:tvcCls];
+}
+
+static BOOL SRLContainerChildIsThreadVC(id container) {
+    if (!container) return NO;
+    return SRLIsThreadVC(SRLReadObjIvar(container, gNavChildVC_Off));
+}
+
+static UINavigationBarAppearance *SRLTransparentNavBarAppearance(void) {
+    static UINavigationBarAppearance *appearance = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        appearance = [[UINavigationBarAppearance alloc] init];
+        [appearance configureWithTransparentBackground];
+        appearance.backgroundColor = [UIColor clearColor];
+        appearance.backgroundEffect = nil;
+        appearance.shadowColor = nil;
+    });
+    return appearance;
+}
+
+static void SRLHideBackdropView(UIView *view, BOOL clearBg) {
+    if (!view || ![view isKindOfClass:[UIView class]]) return;
+    if (!view.hidden) view.hidden = YES;
+    if (view.alpha != 0.0) view.alpha = 0.0;
+    if (view.userInteractionEnabled) view.userInteractionEnabled = NO;
+    if (clearBg && (!view.backgroundColor || !CGColorEqualToColor(view.backgroundColor.CGColor, [UIColor clearColor].CGColor))) {
+        view.backgroundColor = [UIColor clearColor];
+    }
+}
+
+static void SRLApplyFullscreenToNavChildContainer(id container) {
+    if (!SRLContainerChildIsThreadVC(container)) return;
+    SRLHideBackdropView((UIView *)SRLReadObjIvar(container, gNavChildBlurViewOff), NO);
+    SRLHideBackdropView((UIView *)SRLReadObjIvar(container, gNavChildColorOverlayOff), YES);
+    SRLApplyShadowsToMDSNavBarView((UIView *)SRLReadObjIvar(container, gNavChildHorizontalBarOff));
+}
+
+static UIColor *SRLFindAttachedLeafTintInView(UIView *view, UIView *skipBtn, UIColor *superTint, int depth) {
+    if (!view || view == skipBtn || depth > 4 || view.hidden || !view.window) return nil;
+    if ([view isKindOfClass:[UIButton class]] || [view isKindOfClass:[UIImageView class]]) {
+        UIColor *tc = view.tintColor;
+        UITraitCollection *traits = view.traitCollection;
+        if (tc && !SRLIsDefaultSystemBlue(tc, traits)) {
+            if (!superTint) return tc;
+            UIColor *rc = [tc resolvedColorWithTraitCollection:traits];
+            UIColor *rs = [superTint resolvedColorWithTraitCollection:traits];
+            if (!CGColorEqualToColor(rc.CGColor, rs.CGColor)) {
+                return tc;
+            }
+        }
+        return nil;
+    }
+    for (UIView *sub in view.subviews) {
+        UIColor *found = SRLFindAttachedLeafTintInView(sub, skipBtn, superTint, depth + 1);
+        if (found) return found;
+    }
+    return nil;
+}
+
+static UIColor *SRLFindAttachedSiblingTintColor(NSArray *views, UIView *skipBtn, UIColor *superTint) {
     if (![views isKindOfClass:[NSArray class]]) return nil;
     for (id v in views) {
         if (v == skipBtn || ![v isKindOfClass:[UIView class]]) continue;
-        UIView *view = (UIView *)v;
-        if ([view isKindOfClass:[UIButton class]] && view.tintColor) {
-            return view.tintColor;
-        }
-        for (UIView *sub in view.subviews) {
-            if (([sub isKindOfClass:[UIButton class]] || [sub isKindOfClass:[UIImageView class]]) && sub.tintColor) {
-                return sub.tintColor;
-            }
-        }
-        if (view.tintColor) return view.tintColor;
+        UIColor *found = SRLFindAttachedLeafTintInView((UIView *)v, skipBtn, superTint, 0);
+        if (found) return found;
     }
     return nil;
 }
@@ -702,33 +942,87 @@ static void SRLSyncThemeButtonVisuals(id vc, NSArray *siblingViews) {
     if (!st || !st->button) return;
     [st->button srl_updateIconForDark:st->currentlyDark];
 
-    UIColor *tint = SRLFindSiblingTintColor(siblingViews, st->button);
+    // Never capture UIKit's default system blue before the button is attached to a window.
+    if (!st->button.window) {
+        st->button.tintColor = nil;
+        return;
+    }
+
+    UIColor *superTint = st->button.superview.tintColor;
+    UIColor *tint = SRLFindAttachedSiblingTintColor(siblingViews, st->button, superTint);
     if (!tint && st->button.superview) {
-        tint = SRLFindSiblingTintColor(st->button.superview.subviews, st->button);
+        tint = SRLFindAttachedSiblingTintColor(st->button.superview.subviews, st->button, superTint);
     }
     if (!tint && [vc isKindOfClass:[UIViewController class]]) {
-        UIViewController *vcObj = (UIViewController *)vc;
-        NSArray *rightItems = vcObj.navigationItem.rightBarButtonItems;
+        NSArray *rightItems = ((UIViewController *)vc).navigationItem.rightBarButtonItems;
         if ([rightItems count] > 0) {
             NSMutableArray *customViews = [NSMutableArray arrayWithCapacity:[rightItems count]];
             for (UIBarButtonItem *item in rightItems) {
                 if (item.customView) [customViews addObject:item.customView];
             }
-            tint = SRLFindSiblingTintColor(customViews, st->button);
+            tint = SRLFindAttachedSiblingTintColor(customViews, st->button, superTint);
         }
-        if (!tint) {
-            UINavigationBar *navBar = vcObj.navigationController.navigationBar;
-            if (navBar && navBar.tintColor) {
-                tint = navBar.tintColor;
+    }
+    // Setting tintColor = nil lets UIKit natively inherit topTintColor from MDSNavigationBarView / UINavigationBar.
+    st->button.tintColor = tint;
+    SRLApplyReadableShadowToView(st->button, NO, st->button.tintColor);
+}
+
+static void SRLApplyFullscreenHeaderForThreadVC(id vc) {
+    if (![vc isKindOfClass:[UIViewController class]] || !SRLIsThreadVC(vc)) return;
+    UIViewController *vcObj = (UIViewController *)vc;
+    if (vcObj.edgesForExtendedLayout != UIRectEdgeAll) {
+        vcObj.edgesForExtendedLayout = UIRectEdgeAll;
+    }
+    if (!vcObj.extendedLayoutIncludesOpaqueBars) {
+        vcObj.extendedLayoutIncludesOpaqueBars = YES;
+    }
+
+    UINavigationItem *navItem = vcObj.navigationItem;
+    if (navItem && ![objc_getAssociatedObject(navItem, kSRLFullscreenNavItemKey) boolValue]) {
+        objc_setAssociatedObject(navItem, kSRLFullscreenNavItemKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        UINavigationBarAppearance *app = SRLTransparentNavBarAppearance();
+        navItem.standardAppearance = app;
+        navItem.scrollEdgeAppearance = app;
+        navItem.compactAppearance = app;
+    }
+
+    UIViewController *parent = vcObj.parentViewController;
+    Class navChildCls = objc_getClass("MDSNavigationChildContainerViewController");
+    if (navChildCls && [parent isKindOfClass:navChildCls]) {
+        SRLApplyFullscreenToNavChildContainer(parent);
+    } else if (vcObj.navigationController) {
+        UINavigationController *nc = vcObj.navigationController;
+        SEL apiSel = sel_registerName("mds_navigationBarAPI");
+        if ([nc respondsToSelector:apiSel]) {
+            id api = ((id (*)(id, SEL))objc_msgSend)(nc, apiSel);
+            SEL getBlurSel = sel_registerName("disableBlurEffect");
+            SEL setBlurSel = sel_registerName("setDisableBlurEffect:");
+            if (api && [api respondsToSelector:setBlurSel]) {
+                SRLChatThemeState *st = SRLGetChatThemeState(vc);
+                if (st && !st->savedNavBarBlurState && [api respondsToSelector:getBlurSel]) {
+                    st->prevNavBarBlurDisabled = ((BOOL (*)(id, SEL))objc_msgSend)(api, getBlurSel);
+                    st->savedNavBarBlurState = YES;
+                }
+                ((void (*)(id, SEL, BOOL))objc_msgSend)(api, setBlurSel, YES);
             }
         }
+        [nc.navigationBar setNeedsLayout];
+        if (navItem.titleView) {
+            SRLApplyShadowsToThreadTitleView(navItem.titleView);
+        }
+        for (UIBarButtonItem *item in navItem.leftBarButtonItems) {
+            if (item.customView) SRLApplyShadowToHeaderButtonTree(item.customView, 0);
+        }
+        for (UIBarButtonItem *item in navItem.rightBarButtonItems) {
+            if (item.customView) SRLApplyShadowToHeaderButtonTree(item.customView, 0);
+        }
     }
-    if (!tint && st->button.superview && st->button.superview.tintColor) {
-        tint = st->button.superview.tintColor;
+
+    if (navItem.titleView) {
+        SRLApplyShadowsToThreadTitleView(navItem.titleView);
     }
-    if (tint) {
-        st->button.tintColor = tint;
-    }
+    SRLSyncThemeButtonVisuals(vc, nil);
 }
 
 static void SRLReapplyChatThemeForVC(id vc) {
@@ -895,7 +1189,123 @@ static void hook_applyThemeUpdate(
     }
 
     if (viewController) {
-        SRLSyncThemeButtonVisuals(viewController, nil);
+        SRLApplyFullscreenHeaderForThreadVC(viewController);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            SRLApplyFullscreenHeaderForThreadVC(viewController);
+        });
+    }
+}
+
+static void hook_navChildViewDidLayout(id self, SEL _cmd) {
+    gOrigNavChildViewDidLayout(self, _cmd);
+    if (SRLContainerChildIsThreadVC(self)) {
+        SRLApplyFullscreenToNavChildContainer(self);
+    }
+}
+
+static void hook_navChildSetBlurHidden(id self, SEL _cmd, BOOL hidden) {
+    BOOL isChat = SRLContainerChildIsThreadVC(self);
+    gOrigNavChildSetBlurHidden(self, _cmd, isChat ? YES : hidden);
+    if (isChat) {
+        SRLApplyFullscreenToNavChildContainer(self);
+    }
+}
+
+static void hook_navChildRefreshStyle(id self, SEL _cmd) {
+    gOrigNavChildRefreshStyle(self, _cmd);
+    if (SRLContainerChildIsThreadVC(self)) {
+        SRLApplyFullscreenToNavChildContainer(self);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (SRLContainerChildIsThreadVC(self)) {
+                SRLApplyFullscreenToNavChildContainer(self);
+            }
+        });
+    }
+}
+
+static void hook_mdsNavBarLayoutSubviews(id self, SEL _cmd) {
+    gOrigMDSNavBarLayoutSubviews(self, _cmd);
+    if (![self isKindOfClass:[UINavigationBar class]]) return;
+    UINavigationBar *bar = (UINavigationBar *)self;
+    BOOL isChat = [objc_getAssociatedObject(bar.topItem, kSRLFullscreenNavItemKey) boolValue];
+    BOOL didHidBefore = [objc_getAssociatedObject(bar, kSRLNavBarHidBgKey) boolValue];
+    if (!isChat && !didHidBefore) return;
+
+    Class titleViewCls = objc_getClass("MSGNavigationThreadViewTitleView");
+    BOOL restoredAny = NO;
+    for (UIView *sub in bar.subviews) {
+        NSString *clsName = NSStringFromClass([sub class]);
+        if ([clsName rangeOfString:@"BarBackground"].location != NSNotFound) {
+            if (isChat) {
+                SRLHideBackdropView(sub, YES);
+            } else {
+                sub.hidden = NO;
+                sub.alpha = 1.0;
+                restoredAny = YES;
+            }
+        } else if (isChat) {
+            if (titleViewCls && [sub isKindOfClass:titleViewCls]) {
+                SRLApplyShadowsToThreadTitleView(sub);
+            } else {
+                SRLApplyShadowToHeaderButtonTree(sub, 0);
+            }
+        }
+    }
+    if (isChat) {
+        objc_setAssociatedObject(bar, kSRLNavBarHidBgKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    } else if (restoredAny) {
+        objc_setAssociatedObject(bar, kSRLNavBarHidBgKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+}
+
+static void hook_threadVCViewWillAppear(id self, SEL _cmd, BOOL animated) {
+    gOrigThreadVCViewWillAppear(self, _cmd, animated);
+    SRLApplyFullscreenHeaderForThreadVC(self);
+}
+
+static void hook_threadVCViewDidLayout(id self, SEL _cmd) {
+    gOrigThreadVCViewDidLayout(self, _cmd);
+    SRLApplyFullscreenHeaderForThreadVC(self);
+}
+
+static void hook_threadVCViewWillDisappear(id self, SEL _cmd, BOOL animated) {
+    gOrigThreadVCViewWillDisappear(self, _cmd, animated);
+    SRLChatThemeState *st = SRLGetChatThemeState(self);
+    if (!st || !st->savedNavBarBlurState || ![self isKindOfClass:[UIViewController class]]) return;
+
+    UINavigationController *nc = ((UIViewController *)self).navigationController;
+    UIViewController *topVC = nc.topViewController;
+    if (!topVC) return;
+    Class navChildCls = objc_getClass("MDSNavigationChildContainerViewController");
+    BOOL topIsThread = (navChildCls && [topVC isKindOfClass:navChildCls])
+        ? SRLContainerChildIsThreadVC(topVC)
+        : SRLIsThreadVC(topVC);
+    if (!topIsThread) {
+        SEL apiSel = sel_registerName("mds_navigationBarAPI");
+        SEL setBlurSel = sel_registerName("setDisableBlurEffect:");
+        if ([nc respondsToSelector:apiSel]) {
+            id api = ((id (*)(id, SEL))objc_msgSend)(nc, apiSel);
+            if (api && [api respondsToSelector:setBlurSel]) {
+                ((void (*)(id, SEL, BOOL))objc_msgSend)(api, setBlurSel, st->prevNavBarBlurDisabled);
+            }
+        }
+        st->savedNavBarBlurState = NO;
+    }
+}
+
+static void hook_titleViewLayoutSubviews(id self, SEL _cmd) {
+    gOrigTitleViewLayoutSubviews(self, _cmd);
+    SRLApplyShadowsToThreadTitleView((UIView *)self);
+}
+
+static id SRLFindThreadVCForView(UIView *view);
+
+static void hook_titleViewTintDidChange(id self, SEL _cmd) {
+    gOrigTitleViewTintDidChange(self, _cmd);
+    SRLApplyShadowsToThreadTitleView((UIView *)self);
+    id vc = SRLFindThreadVCForView((UIView *)self);
+    if (vc) {
+        SRLSyncThemeButtonVisuals(vc, nil);
     }
 }
 
@@ -2151,6 +2561,33 @@ static void SRLInstallChatHooksLocked(void) {
         gMSGThreadThemeAppThemeOff = ivar_getOffset(iv);
     }
 
+    Class navChildCls = objc_getClass("MDSNavigationChildContainerViewController");
+    if (navChildCls) {
+        if ((iv = class_getInstanceVariable(navChildCls, "_blurView")))            gNavChildBlurViewOff = ivar_getOffset(iv);
+        if ((iv = class_getInstanceVariable(navChildCls, "_colorOverlayView")))    gNavChildColorOverlayOff = ivar_getOffset(iv);
+        if ((iv = class_getInstanceVariable(navChildCls, "_childViewController"))) gNavChildVC_Off = ivar_getOffset(iv);
+        if ((iv = class_getInstanceVariable(navChildCls, "_horizontalBar")))       gNavChildHorizontalBarOff = ivar_getOffset(iv);
+    }
+
+    Class navBarViewCls = objc_getClass("MDSNavigationBarView");
+    if (navBarViewCls) {
+        if ((iv = class_getInstanceVariable(navBarViewCls, "_backBarButtonItemView")))   gNavBarViewBackItemOff = ivar_getOffset(iv);
+        if ((iv = class_getInstanceVariable(navBarViewCls, "_leftBarButtonItemsStack"))) gNavBarViewLeftStackOff = ivar_getOffset(iv);
+        if ((iv = class_getInstanceVariable(navBarViewCls, "_rightBarButtonItemsStack"))) gNavBarViewRightStackOff = ivar_getOffset(iv);
+        if ((iv = class_getInstanceVariable(navBarViewCls, "_customTitleView")))         gNavBarViewCustomTitleOff = ivar_getOffset(iv);
+        if ((iv = class_getInstanceVariable(navBarViewCls, "_titleLabel")))              gNavBarViewTitleLabelOff = ivar_getOffset(iv);
+    }
+
+    Class titleViewCls = objc_getClass("MSGNavigationThreadViewTitleView");
+    if (titleViewCls) {
+        if ((iv = class_getInstanceVariable(titleViewCls, "_backButton")))         gTitleViewBackBtnOff = ivar_getOffset(iv);
+        if ((iv = class_getInstanceVariable(titleViewCls, "_avatarView")))         gTitleViewAvatarOff = ivar_getOffset(iv);
+        if ((iv = class_getInstanceVariable(titleViewCls, "_titleLabel")))         gTitleViewTitleLblOff = ivar_getOffset(iv);
+        if ((iv = class_getInstanceVariable(titleViewCls, "_subtitleLabel")))      gTitleViewSubtitleLblOff = ivar_getOffset(iv);
+        if ((iv = class_getInstanceVariable(titleViewCls, "_subtitleLabelView")))  gTitleViewSubtitleStackOff = ivar_getOffset(iv);
+        if ((iv = class_getInstanceVariable(titleViewCls, "_barButtonStackView"))) gTitleViewBarBtnStackOff = ivar_getOffset(iv);
+    }
+
     // shortcut: 32-arg designated init selector is pinned to Messenger 591 / Facebook 588, upgrade when targeting a newer IPA.
     const char *initSel =
         "initWithMailbox:threadQueryKey:threadModel:threadEntryPoint:participants:threadTheme:"
@@ -2187,6 +2624,20 @@ static void SRLInstallChatHooksLocked(void) {
 
     Class titleRendererCls = objc_getClass("MSGThreadNavigationTitleViewDefaultRenderer");
     SRLReplaceMethod(titleRendererCls, "setRightBarButtons:toView:", (IMP)hook_setRightBarButtonsToView, (void **)&gOrigSetRightBarButtonsToView);
+
+    SRLReplaceMethod(navChildCls, "viewDidLayoutSubviews", (IMP)hook_navChildViewDidLayout, (void **)&gOrigNavChildViewDidLayout);
+    SRLReplaceMethod(navChildCls, "setNavigationBarBlurViewHidden:", (IMP)hook_navChildSetBlurHidden, (void **)&gOrigNavChildSetBlurHidden);
+    SRLReplaceMethod(navChildCls, "refreshCurrentNavigationItemStyleConfiguration", (IMP)hook_navChildRefreshStyle, (void **)&gOrigNavChildRefreshStyle);
+
+    Class mdsNavBarCls = objc_getClass("MDSNavigationBar");
+    SRLReplaceMethod(mdsNavBarCls, "layoutSubviews", (IMP)hook_mdsNavBarLayoutSubviews, (void **)&gOrigMDSNavBarLayoutSubviews);
+
+    SRLReplaceMethod(tvcCls, "viewWillAppear:", (IMP)hook_threadVCViewWillAppear, (void **)&gOrigThreadVCViewWillAppear);
+    SRLReplaceMethod(tvcCls, "viewDidLayoutSubviews", (IMP)hook_threadVCViewDidLayout, (void **)&gOrigThreadVCViewDidLayout);
+    SRLReplaceMethod(tvcCls, "viewWillDisappear:", (IMP)hook_threadVCViewWillDisappear, (void **)&gOrigThreadVCViewWillDisappear);
+
+    SRLReplaceMethod(titleViewCls, "layoutSubviews", (IMP)hook_titleViewLayoutSubviews, (void **)&gOrigTitleViewLayoutSubviews);
+    SRLReplaceMethod(titleViewCls, "tintColorDidChange", (IMP)hook_titleViewTintDidChange, (void **)&gOrigTitleViewTintDidChange);
 }
 
 static void SRLInstallMessengerAppHooksLocked(void) {

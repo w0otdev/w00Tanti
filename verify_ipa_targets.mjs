@@ -192,6 +192,8 @@ const makefileSrc = fs.readFileSync(MAKEFILE_PATH, 'utf8');
 assert.ok(makefileSrc.includes('-framework Security'), 'Makefile must link -framework Security');
 assert.ok(makefileSrc.includes('-framework CoreFoundation'), 'Makefile must link -framework CoreFoundation');
 assert.ok(makefileSrc.includes('-framework CoreGraphics'), 'Makefile must link -framework CoreGraphics');
+assert.ok(makefileSrc.includes('-framework QuartzCore'), 'Makefile must link -framework QuartzCore');
+assert.ok(tweakSrc.includes('#import <QuartzCore/QuartzCore.h>'), 'Tweak.m must import QuartzCore.h');
 assert.ok(tweakSrc.includes('#import <Security/Security.h>'), 'Tweak.m must import Security.h');
 assert.ok(tweakSrc.includes('#import <CoreFoundation/CoreFoundation.h>'), 'Tweak.m must import CoreFoundation.h');
 
@@ -223,6 +225,21 @@ const sharedChatIvars = [
   ['MSGThreadViewThemeManager', '_themeCacheKey', '@"NSObject<NSCopying>"'],
   ['MSGThreadViewThemeManager', '_navigationBarThemeSet', 'B'],
   ['MSGThreadTheme', '_appTheme', '@"MDSTheme"'],
+  ['MDSNavigationChildContainerViewController', '_blurView', '@"UIVisualEffectView"'],
+  ['MDSNavigationChildContainerViewController', '_colorOverlayView', '@"UIView"'],
+  ['MDSNavigationChildContainerViewController', '_childViewController', '@"UIViewController"'],
+  ['MDSNavigationChildContainerViewController', '_horizontalBar', '@"MDSNavigationBarView"'],
+  ['MDSNavigationBarView', '_backBarButtonItemView', '@"MSGBarButtonItemView"'],
+  ['MDSNavigationBarView', '_leftBarButtonItemsStack', '@"UIStackView"'],
+  ['MDSNavigationBarView', '_rightBarButtonItemsStack', '@"UIStackView"'],
+  ['MDSNavigationBarView', '_customTitleView', '@"UIView"'],
+  ['MDSNavigationBarView', '_titleLabel', '@"UILabel"'],
+  ['MSGNavigationThreadViewTitleView', '_backButton', '@"UIButton"'],
+  ['MSGNavigationThreadViewTitleView', '_avatarView', '@"MDSAvatarView"'],
+  ['MSGNavigationThreadViewTitleView', '_titleLabel', '@"MDSLabel"'],
+  ['MSGNavigationThreadViewTitleView', '_subtitleLabel', '@"MDSLabel"'],
+  ['MSGNavigationThreadViewTitleView', '_subtitleLabelView', '@"UIStackView"'],
+  ['MSGNavigationThreadViewTitleView', '_barButtonStackView', '@"UIStackView"'],
 ];
 
 const sharedChatMethods = [
@@ -251,6 +268,18 @@ const sharedChatMethods = [
   ['-', 'MDSTheme', 'themeOption', 'q16@0:8'],
   ['-', 'LSThreadTheme', 'initWithCacheKey:defaultVariant:variantsByColorMode:variantsByHash:themeVariantsList:enableHashing:darkTestEnabled:shouldRegenerateOnPayloadChange:payload:defaultChromeAccentEligible:', '@80@0:8@16@24@32@40@48B56B60B64@68B76'],
   ['-', 'LSThreadQueryKey', 'threadKeyOrClientThreadPK', 'q16@0:8'],
+  // Part 3: Fullscreen transparent header + readable shadows
+  ['-', 'MDSNavigationChildContainerViewController', 'viewDidLayoutSubviews', 'v16@0:8'],
+  ['-', 'MDSNavigationChildContainerViewController', 'setNavigationBarBlurViewHidden:', 'v20@0:8B16'],
+  ['-', 'MDSNavigationChildContainerViewController', 'refreshCurrentNavigationItemStyleConfiguration', 'v16@0:8'],
+  ['-', 'MDSNavigationBar', 'layoutSubviews', 'v16@0:8'],
+  ['-', 'MDSNavigationBar', 'disableBlurEffect', 'B16@0:8'],
+  ['-', 'MDSNavigationBar', 'setDisableBlurEffect:', 'v20@0:8B16'],
+  ['-', 'MSGThreadViewController', 'viewWillAppear:', 'v20@0:8B16'],
+  ['-', 'MSGThreadViewController', 'viewDidLayoutSubviews', 'v16@0:8'],
+  ['-', 'MSGThreadViewController', 'viewWillDisappear:', 'v20@0:8B16'],
+  ['-', 'MSGNavigationThreadViewTitleView', 'layoutSubviews', 'v16@0:8'],
+  ['-', 'MSGNavigationThreadViewTitleView', 'tintColorDidChange', 'v16@0:8'],
 ];
 
 const sharedFXMethods = [
@@ -437,7 +466,7 @@ while ((m = hookRe.exec(tweakSrc)) !== null) {
     `Hooked selector "${m[1]}" in Tweak.m is not in verified method specs`
   );
 }
-assert.ok(hookCount >= 62, `Expected >= 62 direct hook registrations, found ${hookCount}`);
+assert.ok(hookCount >= 71, `Expected >= 71 direct hook registrations, found ${hookCount}`);
 
 console.log(
   `PASS: Verified ${sharedChatIvars.length}x2 ivars, ${totalMethodChecks} ObjC method/ABI checks, 3 notification names, and ${hookCount}+1 hooks across BOTH ${path.basename(MESSENGER_IPA)} and ${path.basename(FACEBOOK_IPA)}`
