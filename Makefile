@@ -18,6 +18,7 @@ CFLAGS := -arch $(ARCH) \
 LDFLAGS := -dynamiclib \
            -install_name "$(INSTALL_NAME)" \
            -framework CoreFoundation \
+           -framework CoreGraphics \
            -framework Foundation \
            -framework Security \
            -framework UIKit \

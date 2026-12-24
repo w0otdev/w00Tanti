@@ -191,6 +191,7 @@ const tweakSrc = fs.readFileSync(TWEAK_PATH, 'utf8');
 const makefileSrc = fs.readFileSync(MAKEFILE_PATH, 'utf8');
 assert.ok(makefileSrc.includes('-framework Security'), 'Makefile must link -framework Security');
 assert.ok(makefileSrc.includes('-framework CoreFoundation'), 'Makefile must link -framework CoreFoundation');
+assert.ok(makefileSrc.includes('-framework CoreGraphics'), 'Makefile must link -framework CoreGraphics');
 assert.ok(tweakSrc.includes('#import <Security/Security.h>'), 'Tweak.m must import Security.h');
 assert.ok(tweakSrc.includes('#import <CoreFoundation/CoreFoundation.h>'), 'Tweak.m must import CoreFoundation.h');
 
