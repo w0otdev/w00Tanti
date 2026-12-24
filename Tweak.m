@@ -1,4 +1,4 @@
-// SilentReadLatest.dylib — Standalone anonymous read, focus-newest-message, and anti-session-kick dylib
+// W00TW34K.dylib — Standalone anonymous read, focus-newest-message, local themes and pins
 // Compatible with both Messenger (591.0.0 + LEM 2.1.3) and Facebook (588.1.0 + MaxFB / FacebookPlus / FBSideloadfix).
 // Compile with: -fno-objc-arc -arch arm64 -miphoneos-version-min=15.1 -dynamiclib
 
@@ -1368,6 +1368,7 @@ static void hook_setRightBarButtonsToView(id self, SEL _cmd, id buttons, id titl
     gOrigSetRightBarButtonsToView(self, _cmd, outButtons, titleView);
 }
 
+#if 0 // Exclude session overrides from this build.
 #pragma mark - Part 2: Anti-Session-Kick Vault & Logout Gate
 
 static NSString * const kSRLServiceMessenger   = @"com.facebook.messenger";
@@ -2481,6 +2482,8 @@ static void hook_fbLoginNewRegUser(id self, SEL _cmd, id user, id nonce, id requ
     gOrigFBLoginNewRegUser(self, _cmd, user, nonce, requestId);
 }
 
+#endif
+
 #pragma mark - Installer (Framework-Agnostic for Messenger + Facebook)
 
 static void SRLReplaceMethod(Class cls, const char *selName, IMP replacement, void **outOrig) {
@@ -2511,6 +2514,7 @@ static BOOL gFBKeychainInstalled   = NO;
 static BOOL gFBSessionInstalled    = NO;
 static BOOL gFBMainInstalled       = NO;
 
+#if 0
 static void SRLInstallFoundationHooksLocked(void) {
     Class ncCls = object_getClass([NSNotificationCenter defaultCenter]);
     if (!ncCls) ncCls = [NSNotificationCenter class];
@@ -2519,6 +2523,7 @@ static void SRLInstallFoundationHooksLocked(void) {
     SRLReplaceMethod(ncCls, "postNotificationName:object:userInfo:", (IMP)hook_ncPostNameObjInfo, (void **)&gOrigNCPostNameObjInfo);
 }
 
+#endif
 static void SRLInstallChatHooksLocked(void) {
     Class mlvcCls = objc_getClass("MSGMessageListViewController");
     if (!mlvcCls) return;
@@ -2640,6 +2645,7 @@ static void SRLInstallChatHooksLocked(void) {
     SRLReplaceMethod(titleViewCls, "tintColorDidChange", (IMP)hook_titleViewTintDidChange, (void **)&gOrigTitleViewTintDidChange);
 }
 
+#if 0
 static void SRLInstallMessengerAppHooksLocked(void) {
     Class appDelCls = objc_getClass("LSAppDelegate");
     if (!appDelCls) return;
@@ -2743,21 +2749,10 @@ static void SRLInstallFBMainHooksLocked(void) {
     SRLReplaceMethod(legacyCtrlCls, "_handleInvalidAccessToken:", (IMP)hook_fbHandleInvalidToken, (void **)&gOrigFBHandleInvalidToken);
 }
 
+#endif
 static void SRLInstallHooksIfReady(void) {
     os_unfair_lock_lock(&gInstallLock);
-    if (!gFoundationInstalled) SRLInstallFoundationHooksLocked();
     if (!gChatInstalled) SRLInstallChatHooksLocked();
-    if (!gLSAuthUtilsInstalled) SRLInstallLSAuthUtilsHooksLocked();
-    if (!gFXInstalled) SRLInstallFXHooksLocked();
-    if (!gLSEngineInstalled) SRLInstallLSEngineHooksLocked();
-    if (!gFBKeychainInstalled) SRLInstallFBKeychainHooksLocked();
-    if (!gMessengerAppInstalled && !gFBSessionInstalled && !gFBMainInstalled) {
-        SRLInstallMessengerAppHooksLocked();
-    }
-    if (!gMessengerAppInstalled) {
-        if (!gFBSessionInstalled) SRLInstallFBSessionHooksLocked();
-        if (!gFBMainInstalled) SRLInstallFBMainHooksLocked();
-    }
     os_unfair_lock_unlock(&gInstallLock);
 }
 
@@ -2767,11 +2762,325 @@ static void SRLImageAddedCallback(const struct mach_header *mh, intptr_t vmaddr_
     SRLInstallHooksIfReady();
 }
 
+// Local UIKit accent. Keep the original tint separately for each window.
+static NSString * const SRLAccentKey = @"SRLLocalAccent_v1";
+static char SRLAccentGestureKey, SRLOriginalTintKey;
+static const struct { NSString *name; unsigned rgb; } SRLAccents[] = {
+    {@"Xanh da trời của Facebook", 0x1A78F4},
+    {@"Tím thạch anh", 0x7828AB},
+    {@"Hồng đỗ quyên", 0x873388},
+    {@"Hồng ửng đỏ", 0x6E4D56},
+    {@"Hồng hoa đăng", 0xA81156},
+    {@"Đỏ cherry", 0xB0041E},
+    {@"Nâu đỏ", 0x982B02},
+    {@"Hổ phách", 0x82471B},
+    {@"Vàng mù tạt", 0x6E5600},
+    {@"Xanh cỏ ba lá", 0x025F02},
+    {@"Ngọc bích", 0x20644D},
+    {@"Xanh lơ", 0x315C62},
+    {@"Xanh việt quất", 0x0155B7},
+    {@"Trắng", 0xFFFFFF},
+};
+static const NSInteger SRLAccentCount = sizeof(SRLAccents) / sizeof(SRLAccents[0]);
+
+static UIColor *SRLAccentColor(NSInteger row) {
+    unsigned rgb = SRLAccents[row].rgb;
+    return [UIColor colorWithRed:(rgb >> 16) / 255.0
+                          green:((rgb >> 8) & 255) / 255.0
+                           blue:(rgb & 255) / 255.0 alpha:1];
+}
+
+static NSInteger SRLSelectedAccent(void) {
+    NSInteger value = [[NSUserDefaults standardUserDefaults] integerForKey:SRLAccentKey];
+    return value > 0 && value <= SRLAccentCount ? value - 1 : -1;
+}
+
+static void SRLApplyAccent(UIWindow *window) {
+    NSInteger row = SRLSelectedAccent();
+    UIColor *original = objc_getAssociatedObject(window, &SRLOriginalTintKey);
+    if (row >= 0) {
+        if (!original) objc_setAssociatedObject(window, &SRLOriginalTintKey,
+            window.tintColor, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        window.tintColor = SRLAccentColor(row);
+    } else if (original) {
+        window.tintColor = original;
+        objc_setAssociatedObject(window, &SRLOriginalTintKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+}
+
+@interface SRLAccentPicker : UITableViewController <UIGestureRecognizerDelegate>
+@end
+
+static BOOL SRLIsThemeTitle(NSString *title) {
+    if (![title isKindOfClass:[NSString class]]) return NO;
+    NSString *name = [title stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].lowercaseString;
+    return [name isEqualToString:@"chủ đề của ứng dụng"] || [name isEqualToString:@"app theme"];
+}
+
+static BOOL SRLHasThemeTitle(UIView *view) {
+    if (view.hidden || view.alpha < 0.01) return NO;
+    if ([view isKindOfClass:[UILabel class]] && SRLIsThemeTitle(((UILabel *)view).text)) return YES;
+    for (UIView *child in view.subviews) {
+        if (SRLHasThemeTitle(child)) return YES;
+    }
+    return NO;
+}
+
+@implementation SRLAccentPicker
++ (BOOL)gestureRecognizer:(UIGestureRecognizer *)gesture shouldReceiveTouch:(UITouch *)touch {
+    for (UIView *view = touch.view; view; view = view.superview) {
+        if ([view isKindOfClass:[UITableViewCell class]] || [view isKindOfClass:[UICollectionViewCell class]]) {
+            return SRLIsThemeTitle(view.accessibilityLabel) || SRLHasThemeTitle(view);
+        }
+    }
+    return NO;
+}
+
++ (void)openPicker:(UIGestureRecognizer *)gesture {
+    if (gesture.state != ([gesture isKindOfClass:[UITapGestureRecognizer class]]
+                          ? UIGestureRecognizerStateRecognized : UIGestureRecognizerStateBegan)) return;
+    UIViewController *host = [(UIWindow *)gesture.view rootViewController];
+    while (host.presentedViewController) host = host.presentedViewController;
+    if (!host.viewIfLoaded.window || host.isBeingDismissed ||
+        [host isKindOfClass:[UIAlertController class]] ||
+        ([host isKindOfClass:[UINavigationController class]] &&
+         [[(UINavigationController *)host topViewController] isKindOfClass:self])) return;
+    SRLAccentPicker *picker = [[[self alloc] initWithStyle:UITableViewStyleInsetGrouped] autorelease];
+    UINavigationController *nav = [[[UINavigationController alloc] initWithRootViewController:picker] autorelease];
+    [host presentViewController:nav animated:YES completion:nil];
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"Chủ đề của ứng dụng";
+    // The reference keeps the selection checkmark blue even for Cherry Red.
+    self.tableView.tintColor = SRLAccentColor(0);
+    self.navigationController.navigationBar.tintColor = SRLAccentColor(0);
+    self.tableView.rowHeight = MAX(46, [UIFont preferredFontForTextStyle:UIFontTextStyleBody].lineHeight + 20);
+    self.navigationItem.rightBarButtonItem = [[[UIBarButtonItem alloc]
+        initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(closePicker)] autorelease];
+    [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"accent"];
+}
+
+- (void)closePicker {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    return SRLAccentCount + 1;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)path {
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"accent" forIndexPath:path];
+    NSInteger row = path.row - 1;
+    UIListContentConfiguration *content = [cell defaultContentConfiguration];
+    content.text = row < 0 ? @"Mặc định" : SRLAccents[row].name;
+    BOOL white = row >= 0 && SRLAccents[row].rgb == 0xFFFFFF;
+    content.image = [UIImage systemImageNamed:row < 0 ? @"arrow.counterclockwise" : @"circle.fill"];
+    if (white) {
+        UIGraphicsBeginImageContextWithOptions(CGSizeMake(22, 22), NO, 0);
+        UIBezierPath *circle = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(0.5, 0.5, 21, 21)];
+        [UIColor.whiteColor setFill];
+        [circle fill];
+        [UIColor.systemGrayColor setStroke];
+        [circle stroke];
+        content.image = [UIGraphicsGetImageFromCurrentImageContext() imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
+        UIGraphicsEndImageContext();
+    }
+    content.imageProperties.preferredSymbolConfiguration = [UIImageSymbolConfiguration configurationWithPointSize:20];
+    content.imageProperties.tintColor = row < 0 ? UIColor.secondaryLabelColor : SRLAccentColor(row);
+    cell.contentConfiguration = content;
+    cell.accessoryType = row == SRLSelectedAccent() ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)path {
+    [[NSUserDefaults standardUserDefaults] setInteger:path.row forKey:SRLAccentKey];
+    SRLApplyAccent(self.view.window);
+    [tableView reloadData];
+}
+@end
+
+static void SRLAttachAccentPicker(UIWindow *window) {
+    if (!window || window.windowLevel != UIWindowLevelNormal || !window.rootViewController) return;
+    if (!objc_getAssociatedObject(window, &SRLAccentGestureKey)) {
+        UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
+            initWithTarget:[SRLAccentPicker class] action:@selector(openPicker:)];
+        tap.delegate = (id<UIGestureRecognizerDelegate>)[SRLAccentPicker class];
+        tap.cancelsTouchesInView = YES;
+        [window addGestureRecognizer:tap];
+        [tap release];
+        UILongPressGestureRecognizer *press = [[UILongPressGestureRecognizer alloc]
+            initWithTarget:[SRLAccentPicker class] action:@selector(openPicker:)];
+        press.numberOfTouchesRequired = 2;
+        press.minimumPressDuration = 0.8;
+        press.cancelsTouchesInView = NO;
+        [window addGestureRecognizer:press];
+        objc_setAssociatedObject(window, &SRLAccentGestureKey, press, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [press release];
+    }
+    SRLApplyAccent(window);
+}
+
+// Messenger-only local shortcuts, independent of the server's pinned threads.
+static NSString * const SRLPinsKey = @"SRLLocalPins_v1";
+static char SRLPinGestureKey;
+
+@interface SRLLocalPins : UITableViewController
+@property(nonatomic, copy) NSString *threadKey;
+@property(nonatomic, copy) NSString *threadName;
+@property(nonatomic, retain) NSMutableArray *pins;
+@end
+
+@implementation SRLLocalPins
+- (void)dealloc {
+    [_threadKey release];
+    [_threadName release];
+    [_pins release];
+    [super dealloc];
+}
+
++ (void)show:(UILongPressGestureRecognizer *)press {
+    if (press.state != UIGestureRecognizerStateBegan) return;
+    UIWindow *window = (UIWindow *)press.view;
+    UIViewController *host = window.rootViewController;
+    while (host.presentedViewController) host = host.presentedViewController;
+    if (!host.viewIfLoaded.window || host.isBeingDismissed ||
+        [host isKindOfClass:[UIAlertController class]] ||
+        ([host isKindOfClass:[UINavigationController class]] &&
+         [[(UINavigationController *)host topViewController] isKindOfClass:self])) return;
+    UIView *hit = [window hitTest:[press locationInView:window] withEvent:nil];
+    UIViewController *thread = SRLFindThreadVCForView(hit);
+    SRLLocalPins *list = [[[self alloc] initWithStyle:UITableViewStyleInsetGrouped] autorelease];
+    if (thread) {
+        NSString *key = SRLThreadKeyStringForVC(thread);
+        if (key.longLongValue > 0) {
+            list.threadKey = key;
+            list.threadName = thread.navigationItem.title ?: thread.title;
+        }
+    }
+    UINavigationController *nav = [[[UINavigationController alloc] initWithRootViewController:list] autorelease];
+    [host presentViewController:nav animated:YES completion:nil];
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"Ghim trên thiết bị";
+    self.pins = [NSMutableArray arrayWithArray:[[NSUserDefaults standardUserDefaults] arrayForKey:SRLPinsKey] ?: @[]];
+    self.navigationItem.rightBarButtonItem = [[[UIBarButtonItem alloc]
+        initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(closePins)] autorelease];
+    if (self.threadKey && ![[self.pins valueForKey:@"id"] containsObject:self.threadKey])
+        self.navigationItem.leftBarButtonItem = [[[UIBarButtonItem alloc]
+            initWithBarButtonSystemItem:UIBarButtonSystemItemAdd target:self action:@selector(addPin)] autorelease];
+    [self.tableView registerClass:UITableViewCell.class forCellReuseIdentifier:@"pin"];
+}
+
+- (void)closePins {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+- (void)savePins {
+    [[NSUserDefaults standardUserDefaults] setObject:self.pins forKey:SRLPinsKey];
+    [self.tableView reloadData];
+}
+
+- (void)addPin {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Ghim cuộc trò chuyện"
+        message:@"Tên này hiển thị cho mọi tài khoản trong ứng dụng trên thiết bị này."
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
+        field.placeholder = @"Tên cuộc trò chuyện";
+        field.text = self.threadName;
+    }];
+    UITextField *field = alert.textFields.firstObject;
+    [alert addAction:[UIAlertAction actionWithTitle:@"Hủy" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Ghim" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        NSString *name = [field.text stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        [self.pins insertObject:@{@"id":self.threadKey, @"name":name.length ? name : self.threadKey} atIndex:0];
+        self.navigationItem.leftBarButtonItem = nil;
+        [self savePins];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    return self.pins.count;
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    return @"Nhấn giữ hai ngón tay trong cuộc trò chuyện rồi chọn + để ghim. Vuốt sang trái để bỏ ghim.";
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)path {
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"pin" forIndexPath:path];
+    UIListContentConfiguration *content = [cell defaultContentConfiguration];
+    content.image = [UIImage systemImageNamed:@"pin.fill"];
+    content.text = self.pins[path.row][@"name"];
+    cell.contentConfiguration = content;
+    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView commitEditingStyle:(UITableViewCellEditingStyle)style forRowAtIndexPath:(NSIndexPath *)path {
+    if (style != UITableViewCellEditingStyleDelete) return;
+    BOOL current = [self.threadKey isEqualToString:self.pins[path.row][@"id"]];
+    [self.pins removeObjectAtIndex:path.row];
+    if (current) self.navigationItem.leftBarButtonItem = [[[UIBarButtonItem alloc]
+        initWithBarButtonSystemItem:UIBarButtonSystemItemAdd target:self action:@selector(addPin)] autorelease];
+    [self savePins];
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)path {
+    [tableView deselectRowAtIndexPath:path animated:YES];
+    NSString *key = self.pins[path.row][@"id"];
+    if ([key isEqualToString:self.threadKey]) { [self closePins]; return; }
+    NSURL *url = [NSURL URLWithString:[NSString stringWithFormat:@"fb-messenger://thread/%lld", key.longLongValue]];
+    [UIApplication.sharedApplication openURL:url options:@{} completionHandler:^(BOOL opened) {
+        if (opened) { [self closePins]; return; }
+        UIAlertController *error = [UIAlertController alertControllerWithTitle:@"Không thể mở cuộc trò chuyện"
+            message:@"Messenger không hỗ trợ liên kết này." preferredStyle:UIAlertControllerStyleAlert];
+        [error addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+        [self presentViewController:error animated:YES completion:nil];
+    }];
+}
+@end
+
+static void SRLAttachLocalPicker(UIWindow *window) {
+    if ([NSBundle.mainBundle.executablePath.lastPathComponent isEqualToString:@"Facebook"]) {
+        SRLAttachAccentPicker(window);
+        return;
+    }
+    if (!window || window.windowLevel != UIWindowLevelNormal || !window.rootViewController ||
+        objc_getAssociatedObject(window, &SRLPinGestureKey)) return;
+    UILongPressGestureRecognizer *press = [[UILongPressGestureRecognizer alloc]
+        initWithTarget:SRLLocalPins.class action:@selector(show:)];
+    press.numberOfTouchesRequired = 2;
+    press.minimumPressDuration = 0.8;
+    press.cancelsTouchesInView = NO;
+    [window addGestureRecognizer:press];
+    objc_setAssociatedObject(window, &SRLPinGestureKey, press, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [press release];
+}
+
 __attribute__((constructor))
 static void SRLInit(void) {
     @autoreleasepool {
         NSString *bundlePath = [[NSBundle mainBundle] bundlePath];
         if (![bundlePath hasSuffix:@".appex"]) {
+            if ([NSBundle.mainBundle.executablePath.lastPathComponent isEqualToString:@"Facebook"] ||
+                [NSBundle.mainBundle.executablePath.lastPathComponent isEqualToString:@"Messenger"] ||
+                objc_getClass("LSAppDelegate")) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [[NSNotificationCenter defaultCenter] addObserverForName:UIWindowDidBecomeKeyNotification
+                        object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
+                            SRLAttachLocalPicker(note.object);
+                        }];
+                    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+                        if ([scene isKindOfClass:[UIWindowScene class]])
+                            SRLAttachLocalPicker(((UIWindowScene *)scene).keyWindow);
+                    }
+                });
+            }
             SRLInstallHooksIfReady();
             // Always register dyld image callback so lazy-loaded frameworks (e.g. Facebook's FBCameraFramework) get hooked on load.
             _dyld_register_func_for_add_image(SRLImageAddedCallback);

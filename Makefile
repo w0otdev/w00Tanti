@@ -1,4 +1,4 @@
-DYLIB_NAME   := SilentReadLatest.dylib
+DYLIB_NAME   := W00TW34K.dylib
 OUT_DIR      := build
 OUT_DYLIB    := $(OUT_DIR)/$(DYLIB_NAME)
 MIN_IOS      := 15.1

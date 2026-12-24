@@ -1,4 +1,4 @@
-name: Build SilentReadLatest.dylib
+name: Build W00TW34K.dylib
 
 on:
   workflow_dispatch:
@@ -14,15 +14,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Build SilentReadLatest.dylib (arm64, iOS 15.1+)
+      - name: Build W00TW34K.dylib (arm64, iOS 15.1+)
         run: |
           make
-          file build/SilentReadLatest.dylib
-          otool -L build/SilentReadLatest.dylib
-          codesign -dv --verbose=2 build/SilentReadLatest.dylib
+          file build/W00TW34K.dylib
+          otool -L build/W00TW34K.dylib
+          codesign -dv --verbose=2 build/W00TW34K.dylib
 
       - name: Upload dylib artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SilentReadLatest-arm64
-          path: build/SilentReadLatest.dylib
+          name: W00TW34K-arm64
+          path: build/W00TW34K.dylib
