@@ -1842,60 +1842,120 @@ static void SRLAttachAccentPicker(UIWindow *window) {
 
 // Messenger-only local shortcuts, independent of the server's pinned threads.
 static NSString * const SRLPinsKey = @"SRLLocalPins_v1";
-static char SRLPinRequestKey;
-static void (*SRLNativePinRow)(id, SEL, id, id, id, int64_t, int64_t, double, id);
+static char SRLPinRequestKey, SRLInboxButtonKey;
+static NSHashTable *SRLInboxHosts;
+static void SRLUpdateInboxButton(UIViewController *host);
+typedef void (*SRLRowAction)(id, SEL, id, id, id, int64_t, int64_t, double, id);
+static SRLRowAction SRLNativePinRow, SRLNativeUnpinRow;
 static void (*SRLNativePinLimit)(id, SEL, id, id);
+static void (*SRLNativePinKey)(id, SEL, id, int64_t, int64_t, int, id, BOOL, id);
+static void (*SRLInboxLayout)(id, SEL);
 
-// Remember only the row involved in a user-initiated Pin action. Let Messenger
-// handle its normal pin, cancellation and completion callbacks unchanged.
-static void SRLPinInboxRow(id cls, SEL cmd, id mailbox, id row, id coordinator,
-                           int64_t target, int64_t unit, double delay, id completion) {
-    SEL keySel = sel_registerName("threadKey");
-    SEL nameSel = sel_registerName("threadName");
-    Method keyMethod = class_getInstanceMethod(object_getClass(row), keySel);
-    Method nameMethod = class_getInstanceMethod(object_getClass(row), nameSel);
-    if (coordinator) objc_setAssociatedObject(coordinator, &SRLPinRequestKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    if (coordinator && keyMethod && !strcmp(method_getTypeEncoding(keyMethod), "q16@0:8")) {
-        int64_t key = ((int64_t (*)(id, SEL))objc_msgSend)(row, keySel);
-        id name = nameMethod && !strcmp(method_getTypeEncoding(nameMethod), "@16@0:8")
-            ? ((id (*)(id, SEL))objc_msgSend)(row, nameSel) : nil;
-        if (key > 0) {
-            NSDictionary *request = @{@"id": @(key).stringValue,
-                @"name": [name isKindOfClass:NSString.class] ? name : @""};
-            objc_setAssociatedObject(coordinator, &SRLPinRequestKey, request, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-                if (objc_getAssociatedObject(coordinator, &SRLPinRequestKey) == request)
-                    objc_setAssociatedObject(coordinator, &SRLPinRequestKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            });
-        }
-    }
-    SRLNativePinRow(cls, cmd, mailbox, row, coordinator, target, unit, delay, completion);
+static void SRLPinsChanged(void) {
+    for (UIViewController *host in SRLInboxHosts.allObjects) SRLUpdateInboxButton(host);
 }
 
-static void SRLPinLimit(id cls, SEL cmd, id coordinator, id handler) {
-    NSDictionary *request = coordinator ? [[objc_getAssociatedObject(coordinator, &SRLPinRequestKey) retain] autorelease] : nil;
-    if (request) objc_setAssociatedObject(coordinator, &SRLPinRequestKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+static void SRLRecordPin(NSDictionary *request, BOOL remove) {
+    NSString *key = request[@"id"];
+    if (!key.length) return;
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSMutableArray *pins = [NSMutableArray arrayWithArray:[defaults arrayForKey:SRLPinsKey] ?: @[]];
+    NSUInteger index = [[pins valueForKey:@"id"] indexOfObject:key];
+    if (remove) {
+        if (index == NSNotFound) return;
+        [pins removeObjectAtIndex:index];
+    } else {
+        if (index != NSNotFound) return;
+        NSString *name = [request[@"name"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        [pins insertObject:@{@"id":key, @"name":name.length ? name : key} atIndex:0];
+    }
+    [defaults setObject:pins forKey:SRLPinsKey];
+    SRLPinsChanged();
+}
 
-    // Messenger 591 normally attaches this callback to its limit alert's
-    // cancel action. Complete that path without presenting any UI.
-    void (^dismiss)(UIAlertAction *) = handler;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        NSString *key = request[@"id"];
-        if (key.length) {
-            NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
-            NSMutableArray *pins = [NSMutableArray arrayWithArray:[defaults arrayForKey:SRLPinsKey] ?: @[]];
-            if (![[pins valueForKey:@"id"] containsObject:key]) {
-                NSString *name = [request[@"name"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
-                [pins insertObject:@{@"id":key, @"name":name.length ? name : key} atIndex:0];
-                [defaults setObject:pins forKey:SRLPinsKey];
-            }
-        }
-        if (dismiss) dismiss([UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]);
+static NSDictionary *SRLPinRowInfo(id row) {
+    SEL keySel = sel_registerName("threadKey"), nameSel = sel_registerName("threadName");
+    Method keyMethod = class_getInstanceMethod(object_getClass(row), keySel);
+    if (!keyMethod || strcmp(method_getTypeEncoding(keyMethod), "q16@0:8")) return nil;
+    int64_t key = ((int64_t (*)(id, SEL))objc_msgSend)(row, keySel);
+    if (!key) return nil;
+    Method nameMethod = class_getInstanceMethod(object_getClass(row), nameSel);
+    id name = nameMethod && !strcmp(method_getTypeEncoding(nameMethod), "@16@0:8")
+        ? ((id (*)(id, SEL))objc_msgSend)(row, nameSel) : nil;
+    return @{@"id":@(key).stringValue, @"name":[name isKindOfClass:NSString.class] ? name : @""};
+}
+
+static NSString * const SRLActivePin = @"W00T.activeInboxPin";
+static void SRLRememberPin(id coordinator, NSDictionary *request) {
+    if (!coordinator || !request) return;
+    objc_setAssociatedObject(coordinator, &SRLPinRequestKey, request, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (objc_getAssociatedObject(coordinator, &SRLPinRequestKey) == request)
+            objc_setAssociatedObject(coordinator, &SRLPinRequestKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     });
 }
 
+static void SRLPinInboxRow(id cls, SEL cmd, id mailbox, id row, id coordinator,
+                           int64_t target, int64_t unit, double delay, id completion) {
+    NSDictionary *request = SRLPinRowInfo(row);
+    NSMutableDictionary *scope = NSThread.currentThread.threadDictionary;
+    id previous = [[scope[SRLActivePin] retain] autorelease];
+    scope[SRLActivePin] = request;
+    SRLRememberPin(coordinator, request);
+    @try {
+        SRLNativePinRow(cls, cmd, mailbox, row, coordinator, target, unit, delay, completion);
+    } @finally {
+        scope[SRLActivePin] = previous;
+    }
+}
+
+static void SRLPinByKey(id cls, SEL cmd, id mailbox, int64_t key, int64_t mailboxType,
+                        int type, id coordinator, BOOL silent, id completion) {
+    NSMutableDictionary *scope = NSThread.currentThread.threadDictionary;
+    NSDictionary *previous = [[scope[SRLActivePin] retain] autorelease];
+    NSDictionary *request = previous ?: objc_getAssociatedObject(coordinator, &SRLPinRequestKey);
+    if (key && [request[@"id"] longLongValue] != key)
+        request = @{@"id":@(key).stringValue, @"name":previous[@"name"] ?: @""};
+    scope[SRLActivePin] = request;
+    SRLRememberPin(coordinator, request);
+    @try {
+        SRLNativePinKey(cls, cmd, mailbox, key, mailboxType, type, coordinator, silent, completion);
+    } @finally {
+        scope[SRLActivePin] = previous;
+    }
+}
+
+static void SRLUnpinInboxRow(id cls, SEL cmd, id mailbox, id row, id coordinator,
+                             int64_t target, int64_t unit, double delay, id completion) {
+    NSDictionary *request = SRLPinRowInfo(row);
+    if (request) dispatch_async(dispatch_get_main_queue(), ^{ SRLRecordPin(request, YES); });
+    SRLNativeUnpinRow(cls, cmd, mailbox, row, coordinator, target, unit, delay, completion);
+}
+
+static void SRLPinLimit(id cls, SEL cmd, id coordinator, id handler) {
+    NSDictionary *request = NSThread.currentThread.threadDictionary[SRLActivePin] ?:
+        objc_getAssociatedObject(coordinator, &SRLPinRequestKey);
+    if (!request) {
+        SRLNativePinLimit(cls, cmd, coordinator, handler);
+        return;
+    }
+    void (^dismiss)(UIAlertAction *) = handler;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        SRLRecordPin(request, NO);
+        if (dismiss) dismiss([UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]);
+    });
+    if (coordinator) objc_setAssociatedObject(coordinator, &SRLPinRequestKey, nil, OBJC_ASSOCIATION_ASSIGN);
+}
+
+static void SRLLayoutInbox(UIViewController *host, SEL cmd) {
+    SRLInboxLayout(host, cmd);
+    if (!SRLInboxHosts) SRLInboxHosts = [[NSHashTable weakObjectsHashTable] retain];
+    if (![SRLInboxHosts containsObject:host]) [SRLInboxHosts addObject:host];
+    SRLUpdateInboxButton(host);
+}
+
 static void SRLInstallLocalPinFallback(void) {
-    if (SRLNativePinRow && SRLNativePinLimit) return;
+    if (SRLNativePinRow && SRLNativePinLimit && SRLInboxLayout && SRLNativePinKey && SRLNativeUnpinRow) return;
     Class meta = object_getClass(objc_getClass("MSGThreadListActionFavoriteActionHandler"));
     if (!meta) return;
     const char *row = "handleWithMailbox:inboxRow:navigationCoordinator:clickTarget:unitType:delay:actionCompletion:";
@@ -1904,6 +1964,34 @@ static void SRLInstallLocalPinFallback(void) {
     Method b = class_getInstanceMethod(meta, sel_registerName(limit));
     if (!a || !b || strcmp(method_getTypeEncoding(a), "v72@0:8@16@24@32q40q48d56@?64") ||
         strcmp(method_getTypeEncoding(b), "v32@0:8@16@?24")) return;
+    SRLInstallComposerColor(objc_getClass("MSGInboxViewController"), "viewDidLayoutSubviews",
+        "v16@0:8", (IMP)SRLLayoutInbox, (void **)&SRLInboxLayout);
+    SRLInstallComposerColor(meta,
+        "favoriteThreadWithMailbox:threadKeyOfThreadsTable:mailboxType:threadType:navigationCoordinator:shouldFailSilently:actionCompletion:",
+        "v64@0:8@16q24q32i40@44B52@?56", (IMP)SRLPinByKey, (void **)&SRLNativePinKey);
+    SRLInstallComposerColor(object_getClass(objc_getClass("MSGThreadListActionUnfavoriteActionHandler")),
+        row, "v72@0:8@16@24@32q40q48d56@?64", (IMP)SRLUnpinInboxRow, (void **)&SRLNativeUnpinRow);
+    if (!SRLNativePinRow && SRLNativeUnpinRow) {
+        const char *adapters[] = {"MSGInboxRowAdapter", "MSGMuseInboxRowAdapter",
+            "MCSSThreadListRowDataAsInboxRowAdapter", "_TtC30MSGThreadListDataSourceSupport26MSGThreadManagerRowAdapter"};
+        SEL fav = sel_registerName("isFavorited"), key = sel_registerName("threadKey");
+        for (NSUInteger i = 0; i < sizeof(adapters)/sizeof(*adapters); i++) {
+            Class adapter = objc_getClass(adapters[i]);
+            Method m = class_getInstanceMethod(adapter, fav), k = class_getInstanceMethod(adapter, key);
+            if (!m || !k || strcmp(method_getTypeEncoding(m), "B16@0:8") ||
+                strcmp(method_getTypeEncoding(k), "q16@0:8")) continue;
+            BOOL (*native)(id, SEL) = (BOOL (*)(id, SEL))method_getImplementation(m);
+            IMP local = imp_implementationWithBlock(^BOOL(id item) {
+                if (native(item, fav)) return YES;
+                int64_t tid = ((int64_t (*)(id, SEL))objc_msgSend)(item, key);
+                NSArray *pins = [NSUserDefaults.standardUserDefaults arrayForKey:SRLPinsKey];
+                for (NSDictionary *pin in pins)
+                    if ([pin[@"id"] longLongValue] == tid && tid) return YES;
+                return NO;
+            });
+            class_replaceMethod(adapter, fav, local, method_getTypeEncoding(m));
+        }
+    }
     if (!SRLNativePinLimit) SRLReplaceMethod(meta, limit, (IMP)SRLPinLimit, (void **)&SRLNativePinLimit);
     if (!SRLNativePinRow) SRLReplaceMethod(meta, row, (IMP)SRLPinInboxRow, (void **)&SRLNativePinRow);
 }
@@ -1985,6 +2073,14 @@ static UIView *SRLStickerGrid(UIView *view) {
 @end
 
 @implementation SRLLocalPins
++ (void)openInboxPins:(UIButton *)button {
+    UIViewController *host = button.window.rootViewController;
+    while (host.presentedViewController) host = host.presentedViewController;
+    if (!host.viewIfLoaded.window || host.isBeingDismissed) return;
+    SRLLocalPins *list = [[[self alloc] initWithStyle:UITableViewStyleInsetGrouped] autorelease];
+    UINavigationController *nav = [[[UINavigationController alloc] initWithRootViewController:list] autorelease];
+    [host presentViewController:nav animated:YES completion:nil];
+}
 - (void)dealloc {
     [_stickerImages release];
     [_stickerGrid release];
@@ -2182,6 +2278,7 @@ static UIView *SRLStickerGrid(UIView *view) {
 
 - (void)savePins {
     [[NSUserDefaults standardUserDefaults] setObject:self.pins forKey:SRLPinsKey];
+    SRLPinsChanged();
     [self.tableView reloadData];
 }
 
@@ -2245,6 +2342,30 @@ static UIView *SRLStickerGrid(UIView *view) {
     }];
 }
 @end
+
+static void SRLUpdateInboxButton(UIViewController *host) {
+    UIView *view = host.viewIfLoaded;
+    if (!view) return;
+    NSUInteger count = [NSUserDefaults.standardUserDefaults arrayForKey:SRLPinsKey].count;
+    UIButton *button = objc_getAssociatedObject(host, &SRLInboxButtonKey);
+    if (!count) { [button removeFromSuperview]; return; }
+    if (!button) {
+        button = [UIButton buttonWithType:UIButtonTypeSystem];
+        button.backgroundColor = UIColor.systemBlueColor;
+        button.tintColor = UIColor.whiteColor;
+        button.layer.cornerRadius = 22;
+        [button setImage:[UIImage systemImageNamed:@"pin.fill"] forState:UIControlStateNormal];
+        [button addTarget:SRLLocalPins.class action:@selector(openInboxPins:) forControlEvents:UIControlEventTouchUpInside];
+        button.accessibilityLabel = @"Ghim trên thiết bị";
+        objc_setAssociatedObject(host, &SRLInboxButtonKey, button, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (button.superview != view) [view addSubview:button];
+    NSString *title = [NSString stringWithFormat:@" %lu", (unsigned long)count];
+    if (![button.currentTitle isEqualToString:title]) [button setTitle:title forState:UIControlStateNormal];
+    CGRect safe = view.safeAreaLayoutGuide.layoutFrame;
+    CGFloat width = MAX(64, button.intrinsicContentSize.width + 24);
+    button.frame = CGRectMake(CGRectGetMaxX(safe) - width - 14, CGRectGetMaxY(safe) - 60, width, 44);
+}
 
 static void SRLAttachLocalPicker(UIWindow *window) {
     if ([NSBundle.mainBundle.executablePath.lastPathComponent isEqualToString:@"Facebook"]) {
