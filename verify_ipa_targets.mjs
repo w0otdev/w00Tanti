@@ -309,14 +309,21 @@ const sharedLSEngineMethods = [
   ['-', 'LSCachedCredentialsPersister', 'initWithKeychainController:availability:', '@32@0:8@16Q24'],
   ['-', 'LSCachedCredentialsPersister', 'clearCachedCredentialsWithCompletion:', 'v24@0:8@?16'],
   ['-', 'LSKeychainItemController', 'serviceID', '@16@0:8'],
+  ['-', 'LSKeychainItemController', 'userID', '@16@0:8'],
+  ['-', 'LSKeychainItemController', 'accessGroup', '@16@0:8'],
   ['-', 'LSKeychainItemController', 'loadItem:', '@24@0:8^@16'],
   ['-', 'LSKeychainItemController', 'loadItemWithTargetQueue:onSuccess:onError:', 'v40@0:8@16@?24@?32'],
+  ['-', 'LSKeychainItemController', 'createItem:error:', 'B32@0:8@16^@24'],
+  ['-', 'LSKeychainItemController', 'createItem:withTargetQueue:onSuccess:onError:', 'v48@0:8@16@24@?32@?40'],
   ['-', 'LSKeychainItemController', 'saveItem:error:', 'B32@0:8@16^@24'],
   ['-', 'LSKeychainItemController', 'saveItem:withTargetQueue:onSuccess:onError:', 'v48@0:8@16@24@?32@?40'],
   ['-', 'LSKeychainItemController', 'updateItem:error:', 'B32@0:8@?16^@24'],
   ['-', 'LSKeychainItemController', 'updateItem:withTargetQueue:onSuccess:onError:', 'v48@0:8@?16@24@?32@?40'],
   ['-', 'LSKeychainItemController', 'removeItem:', 'B24@0:8^@16'],
   ['-', 'LSKeychainItemController', 'removeItemWithTargetQueue:onSuccess:onError:', 'v40@0:8@16@?24@?32'],
+  ['-', 'LSKeychainMultiItemController', 'serviceID', '@16@0:8'],
+  ['-', 'LSKeychainMultiItemController', 'accessGroup', '@16@0:8'],
+  ['-', 'LSKeychainMultiItemController', 'loadItemsWithTargetQueue:onSuccess:onError:', 'v40@0:8@16@?24@?32'],
   ['-', 'LSKeychainItem', 'initWithServiceID:userID:secretValue:accessibleAttr:isSynchronizable:genericData:', '@60@0:8@16@24@32@40B48@52'],
   ['-', 'LSKeychainItem', 'copyWithAccessibleAttr:', '@24@0:8@16'],
   ['-', 'LSKeychainItem', 'userID', '@16@0:8'],
@@ -330,8 +337,12 @@ const sharedLSEngineMethods = [
 
 const sharedFBKeychainMethods = [
   ['-', 'FBKeychainItemController', 'serviceID', '@16@0:8'],
+  ['-', 'FBKeychainItemController', 'userID', '@16@0:8'],
+  ['-', 'FBKeychainItemController', 'accessGroup', '@16@0:8'],
   ['-', 'FBKeychainItemController', 'loadItem:', '@24@0:8^@16'],
   ['-', 'FBKeychainItemController', 'loadItemWithTargetQueue:onSuccess:onError:', 'v40@0:8@16@?24@?32'],
+  ['-', 'FBKeychainItemController', 'createItem:error:', 'B32@0:8@16^@24'],
+  ['-', 'FBKeychainItemController', 'createItem:withTargetQueue:onSuccess:onError:', 'v48@0:8@16@24@?32@?40'],
   ['-', 'FBKeychainItemController', 'saveItem:error:', 'B32@0:8@16^@24'],
   ['-', 'FBKeychainItemController', 'saveItem:withTargetQueue:onSuccess:onError:', 'v48@0:8@16@24@?32@?40'],
   ['-', 'FBKeychainItemController', 'updateItem:error:', 'B32@0:8@?16^@24'],
@@ -461,7 +472,13 @@ try {
 }
 
 // 3) Assert every hooked selector across BOTH Tweak.m and w00tanti.m is accounted for
-const foundationSels = new Set(['postNotification:', 'postNotificationName:object:userInfo:']);
+const foundationSels = new Set([
+  'postNotification:',
+  'postNotificationName:object:userInfo:',
+  'objectForKey:',
+  'setObject:forKey:',
+  'removeObjectForKey:',
+]);
 const hookRe = /SRLReplace(?:Class)?Method\([^,]+,\s*"([^"]+)"/g;
 let m;
 let tweakHookCount = 0;
@@ -478,7 +495,7 @@ while ((m = hookRe.exec(antiSrc)) !== null) {
   );
 }
 assert.ok(tweakHookCount >= 24, `Expected >= 24 chat/UI hooks in Tweak.m, found ${tweakHookCount}`);
-assert.ok(antiHookCount >= 47, `Expected >= 47 anti-kick hooks in w00tanti.m, found ${antiHookCount}`);
+assert.ok(antiHookCount >= 58, `Expected >= 58 anti-kick hooks in w00tanti.m, found ${antiHookCount}`);
 
 console.log(
   `PASS: Verified ${sharedChatIvars.length}x2 ivars, ${totalMethodChecks} ObjC method/ABI checks, 3 notification names, ${tweakHookCount} W00TW34K hooks + ${antiHookCount} w00tanti hooks across BOTH ${path.basename(MESSENGER_IPA)} and ${path.basename(FACEBOOK_IPA)}`
