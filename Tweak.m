@@ -61,6 +61,7 @@ typedef void (*HandleLogoutMSplitIMP)(id, SEL, id, NSUInteger, id);
 typedef void (*DidInvalidateTokenIMP)(id, SEL, id, id, NSInteger);
 typedef BOOL (*BoolBoolIMP)(id, SEL, BOOL);
 typedef BOOL (*BoolObjIMP)(id, SEL, id);
+typedef NSInteger (*IntNoArgIMP)(id, SEL);
 typedef id (*InitPersisterIMP)(id, SEL, id, NSUInteger);
 typedef id (*LoadItemSyncIMP)(id, SEL, NSError **);
 typedef BOOL (*BoolObjErrIMP)(id, SEL, id, NSError **);
@@ -100,6 +101,7 @@ static VoidObjIMP gOrigShowThreadInstance = NULL;
 
 // Part 3: Per-chat light/dark theme toggle originals (Messenger LightSpeedCore + Facebook FBCameraFramework).
 static ApplyThemeUpdateIMP gOrigApplyThemeUpdate = NULL;
+static IntNoArgIMP gOrigThreadThemeKeyboardAppearance = NULL;
 static VoidNoArgIMP gOrigUpdateRightBarButtonItems = NULL;
 static VoidObjIMP gOrigForwardRightBarButtonViews = NULL;
 static VoidObjObjIMP gOrigSetRightBarButtonsToView = NULL;
@@ -813,6 +815,37 @@ static void SRLResetChatThemeForVC(id vc) {
     SRLReapplyChatThemeForVC(vc);
 }
 
+static void SRLForceDarkKeyboardInView(UIView *view, int depth) {
+    if (!view || depth > 10) return;
+    if ([view isKindOfClass:[UITextView class]]) {
+        UITextView *tv = (UITextView *)view;
+        if (tv.keyboardAppearance != UIKeyboardAppearanceDark) {
+            tv.keyboardAppearance = UIKeyboardAppearanceDark;
+            if ([tv isFirstResponder]) {
+                [tv reloadInputViews];
+            }
+        }
+    } else if ([view isKindOfClass:[UITextField class]]) {
+        UITextField *tf = (UITextField *)view;
+        if (tf.keyboardAppearance != UIKeyboardAppearanceDark) {
+            tf.keyboardAppearance = UIKeyboardAppearanceDark;
+            if ([tf isFirstResponder]) {
+                [tf reloadInputViews];
+            }
+        }
+    }
+    for (UIView *sub in view.subviews) {
+        SRLForceDarkKeyboardInView(sub, depth + 1);
+    }
+}
+
+static NSInteger hook_threadThemeKeyboardAppearance(id self, SEL _cmd) {
+    (void)self;
+    (void)_cmd;
+    // Keep the chat composer keyboard dark even when the chat theme is switched to Light.
+    return UIKeyboardAppearanceDark;
+}
+
 static void hook_applyThemeUpdate(
     id self, SEL _cmd,
     id appTheme, id threadView, id titleViewLoaderItem, id sideswipePillView, id viewController
@@ -850,6 +883,16 @@ static void hook_applyThemeUpdate(
     gInApplyThemeReentry = YES;
     gOrigApplyThemeUpdate(self, _cmd, effectiveAppTheme, threadView, titleViewLoaderItem, sideswipePillView, viewController);
     gInApplyThemeReentry = NO;
+
+    if (threadView) {
+        SEL compSel = sel_registerName("composerView");
+        if ([threadView respondsToSelector:compSel]) {
+            id compView = ((id (*)(id, SEL))objc_msgSend)(threadView, compSel);
+            if ([compView isKindOfClass:[UIView class]]) {
+                SRLForceDarkKeyboardInView((UIView *)compView, 0);
+            }
+        }
+    }
 
     if (viewController) {
         SRLSyncThemeButtonVisuals(viewController, nil);
@@ -2136,6 +2179,7 @@ static void SRLInstallChatHooksLocked(void) {
     SRLReplaceMethod(pluginCls, "MSGThreadViewControllerProvider_MSGShowThreadViewControllerInstance:", (IMP)hook_showThreadInstance, (void **)&gOrigShowThreadInstance);
 
     SRLReplaceMethod(tmCls, "applyThemeUpdate:threadView:titleViewLoaderItem:sideswipePillView:viewController:", (IMP)hook_applyThemeUpdate, (void **)&gOrigApplyThemeUpdate);
+    SRLReplaceMethod(msgThemeCls, "_keyboardAppearance", (IMP)hook_threadThemeKeyboardAppearance, (void **)&gOrigThreadThemeKeyboardAppearance);
 
     Class navBarMgrCls = objc_getClass("MSGThreadViewNavBarManager");
     SRLReplaceMethod(navBarMgrCls, "updateRightBarButtonItems", (IMP)hook_updateRightBarButtonItems, (void **)&gOrigUpdateRightBarButtonItems);

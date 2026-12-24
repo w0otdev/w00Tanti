@@ -246,6 +246,8 @@ const sharedChatMethods = [
   ['-', 'MSGThreadNavigationTitleViewDefaultRenderer', 'setRightBarButtons:toView:', 'v32@0:8@16@24'],
   ['-', 'MSGThreadTheme', 'initWithThreadTheme:appTheme:location:mailbox:', '@48@0:8@16@24q32@40'],
   ['-', 'MSGThreadTheme', '_updateThemeOptionIfNecessary:', 'v24@0:8@16'],
+  ['-', 'MSGThreadTheme', '_keyboardAppearance', 'q16@0:8'],
+  ['-', 'MSGThreadView', 'composerView', '@16@0:8'],
   ['-', 'MDSTheme', 'themeOption', 'q16@0:8'],
   ['-', 'LSThreadTheme', 'initWithCacheKey:defaultVariant:variantsByColorMode:variantsByHash:themeVariantsList:enableHashing:darkTestEnabled:shouldRegenerateOnPayloadChange:payload:defaultChromeAccentEligible:', '@80@0:8@16@24@32@40@48B56B60B64@68B76'],
   ['-', 'LSThreadQueryKey', 'threadKeyOrClientThreadPK', 'q16@0:8'],
@@ -435,7 +437,7 @@ while ((m = hookRe.exec(tweakSrc)) !== null) {
     `Hooked selector "${m[1]}" in Tweak.m is not in verified method specs`
   );
 }
-assert.ok(hookCount >= 61, `Expected >= 61 direct hook registrations, found ${hookCount}`);
+assert.ok(hookCount >= 62, `Expected >= 62 direct hook registrations, found ${hookCount}`);
 
 console.log(
   `PASS: Verified ${sharedChatIvars.length}x2 ivars, ${totalMethodChecks} ObjC method/ABI checks, 3 notification names, and ${hookCount}+1 hooks across BOTH ${path.basename(MESSENGER_IPA)} and ${path.basename(FACEBOOK_IPA)}`
