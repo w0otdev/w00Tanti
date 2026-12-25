@@ -3,6 +3,7 @@
 // Compile with: -fno-objc-arc -arch arm64 -miphoneos-version-min=15.1 -dynamiclib
 
 #import <CoreFoundation/CoreFoundation.h>
+#import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
@@ -11,6 +12,7 @@
 #import <objc/runtime.h>
 #import <dlfcn.h>
 #import <mach-o/dyld.h>
+#import <mach-o/loader.h>
 #import <os/lock.h>
 #import <math.h>
 #import <stdatomic.h>
@@ -849,12 +851,16 @@ static CALayer *SRLVariableBackdrop(CAGradientLayer *gradient, CGFloat radius) {
     CAGradientLayer *gradient = [CAGradientLayer layer];
     gradient.startPoint = CGPointMake(0.5, top ? 0 : 1);
     gradient.endPoint = CGPointMake(0.5, top ? 1 : 0);
-    UIColor *solid = UIColor.blackColor;
-    gradient.colors = @[(id)solid.CGColor, (id)[solid colorWithAlphaComponent:0.96].CGColor,
-                        (id)[solid colorWithAlphaComponent:0.68].CGColor,
-                        (id)[solid colorWithAlphaComponent:0.19].CGColor, (id)UIColor.clearColor.CGColor];
-    gradient.locations = @[@0, @0.28, @0.56, @0.82, @1];
-    _backdrop = SRLVariableBackdrop(gradient, top ? 18.0 : 14.0);
+    // Sample smoothstep once per edge so the radius tapers gently at both ends.
+    const NSUInteger steps = 16;
+    NSMutableArray *colors = [NSMutableArray arrayWithCapacity:steps + 1];
+    for (NSUInteger i = 0; i <= steps; i++) {
+        CGFloat t = (CGFloat)i / steps;
+        CGFloat alpha = 1.0 - t * t * (3.0 - 2.0 * t);
+        [colors addObject:(id)[UIColor colorWithWhite:0 alpha:alpha].CGColor];
+    }
+    gradient.colors = colors;
+    _backdrop = SRLVariableBackdrop(gradient, top ? 14.0 : 11.0);
     if (_backdrop) {
         [self.layer addSublayer:_backdrop];
     } else {
@@ -864,8 +870,12 @@ static CALayer *SRLVariableBackdrop(CAGradientLayer *gradient, CGFloat radius) {
         blur.frame = self.bounds;
         blur.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         [self addSubview:blur];
-        self.layer.mask = gradient;
     }
+    // The radius image is already baked. Fade the filtered pixels too, so
+    // fine text comes into focus before the last few points of the blur.
+    gradient.startPoint = CGPointMake(0.5, top ? 0.28 : 0.72);
+    CALayer *effectLayer = _backdrop ?: self.layer;
+    effectLayer.mask = gradient;
     return self;
 }
 
@@ -874,7 +884,8 @@ static CALayer *SRLVariableBackdrop(CAGradientLayer *gradient, CGFloat radius) {
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     _backdrop.frame = self.bounds;
-    self.layer.mask.frame = self.bounds;
+    CALayer *effectLayer = _backdrop ?: self.layer;
+    effectLayer.mask.frame = self.bounds;
     [CATransaction commit];
 }
 @end
@@ -916,7 +927,7 @@ static void SRLUpdateHeaderBlur(UIViewController *vc, UIView *bar) {
         CGFloat statusHeight = thread.window.safeAreaInsets.top;
         bottom = MAX(bottom, top + statusHeight + 44.0);
     }
-    CGFloat height = MIN(bottom - top + 18.0, CGRectGetHeight(thread.bounds) * 0.45);
+    CGFloat height = MIN(bottom - top + 52.0, CGRectGetHeight(thread.bounds) * 0.45);
     SRLSetChatEdgeBlur(thread, CGRectMake(CGRectGetMinX(thread.bounds), top, CGRectGetWidth(thread.bounds), height), YES);
 }
 
@@ -1575,7 +1586,7 @@ static void SRLUpdateComposerBlur(UIView *bar, UIView *row) {
         SRLSetChatEdgeBlur(bar, CGRectZero, NO);
         return;
     }
-    CGFloat top = CGRectGetMinY(zone) - 18.0;
+    CGFloat top = CGRectGetMinY(zone) - 42.0;
     if (bar.clipsToBounds) top = MAX(top, CGRectGetMinY(bar.bounds));
     CGFloat bottom = MIN(CGRectGetMaxY(bar.bounds), CGRectGetMaxY(zone) + 8.0);
     CGRect frame = CGRectMake(CGRectGetMinX(bar.bounds), top, CGRectGetWidth(bar.bounds), MAX(0, bottom - top));
@@ -1618,6 +1629,69 @@ static void SRLComposerStackLayout(id bar, SEL cmd) {
     SRLClearComposerBar(bar);
 }
 
+// Keep UIKit's timing on the originating screen. Messenger supplies the actual
+// inset, including safe-area and accessory adjustments, through LSComposerView.
+@interface SRLKeyboardTransition : NSObject {
+@public
+    CFTimeInterval deadline;
+    UIViewAnimationOptions options;
+}
+@end
+@implementation SRLKeyboardTransition
+@end
+
+static char SRLKeyboardTransitionKey;
+static void SRLKeyboardFrameWillChange(NSNotification *note) {
+    UIScreen *screen = [note.object isKindOfClass:UIScreen.class] ? note.object : UIScreen.mainScreen;
+    NSDictionary *info = note.userInfo;
+    NSTimeInterval duration = [info[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
+    CGRect start = [info[UIKeyboardFrameBeginUserInfoKey] CGRectValue];
+    CGRect end = [info[UIKeyboardFrameEndUserInfoKey] CGRectValue];
+    NSNumber *local = info[UIKeyboardIsLocalUserInfoKey];
+    // Zero-duration updates track the user's finger during an interactive drag.
+    // Discard any outstanding timing immediately, including on a cancelled drag.
+    SRLKeyboardTransition *transition = nil;
+    if (duration > 0 && (!local || local.boolValue) && !UIAccessibilityIsReduceMotionEnabled() &&
+        fabs(CGRectGetMinY(start) - CGRectGetMinY(end)) > 0.5) {
+        transition = [[[SRLKeyboardTransition alloc] init] autorelease];
+        transition->deadline = CACurrentMediaTime() + duration;
+        NSUInteger curve = [info[UIKeyboardAnimationCurveUserInfoKey] unsignedIntegerValue];
+        transition->options = (curve << 16) | UIViewAnimationOptionBeginFromCurrentState |
+                              UIViewAnimationOptionAllowUserInteraction;
+    }
+    objc_setAssociatedObject(screen, &SRLKeyboardTransitionKey, transition, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static void (*gComposerKeyboardInset)(UIView *, SEL, CGFloat);
+static void SRLComposerKeyboardInset(UIView *bar, SEL cmd, CGFloat inset) {
+    UIWindow *window = bar.window;
+    if (!window.isKeyWindow || !SRLFindThreadVCForView(bar) || UIAccessibilityIsReduceMotionEnabled()) {
+        gComposerKeyboardInset(bar, cmd, inset);
+        return;
+    }
+
+    SRLKeyboardTransition *transition = objc_getAssociatedObject(window.screen, &SRLKeyboardTransitionKey);
+    NSTimeInterval remaining = transition ? transition->deadline - CACurrentMediaTime() : 0;
+    void (^applyInset)(void) = ^{
+        gComposerKeyboardInset(bar, cmd, inset);
+        SRLChatEdgeBlur *blur = objc_getAssociatedObject(bar, &SRLChatEdgeBlurKey);
+        // Scrub the fade continuously when the keyboard follows a drag.
+        CGFloat travel = MAX(0.0, inset - window.safeAreaInsets.bottom);
+        CGFloat progress = MIN(1.0, travel / 180.0);
+        blur.alpha = 1.0 - 0.14 * progress * progress * (3.0 - 2.0 * progress);
+    };
+    // Inherit Messenger's own animation when present. Only bridge layout passes
+    // that would otherwise jump directly to the keyboard's final position.
+    if (remaining <= 0 || [UIView inheritedAnimationDuration] > 0 || ![UIView areAnimationsEnabled]) {
+        applyInset();
+        return;
+    }
+    [UIView animateWithDuration:remaining delay:0 options:transition->options animations:^{
+        applyInset();
+        [bar.superview layoutIfNeeded];
+    } completion:nil];
+}
+
 static VoidObjIMP gComposerDidChange = NULL;
 static void SRLComposerDidChange(id controller, SEL cmd, id input);
 static VoidNoArgIMP gComposerUnmark = NULL;
@@ -1631,6 +1705,57 @@ static void SRLInstallCheckedMethod(Class cls, const char *name, const char *enc
     if (m && m != class_getInstanceMethod(class_getSuperclass(cls), sel) &&
         !strcmp(method_getTypeEncoding(m), encoding))
         SRLReplaceMethod(cls, name, replacement, original);
+}
+
+// All four composer pages inherit their colors from the expressions tray.
+// UIKit handles system controls, while Messenger resolves its own MDS colors
+// from the nearest view with a theme override (option 1 is dark in 591).
+static void SRLApplyDarkTrayTheme(UIView *view) {
+    if (!view) return;
+    if (view.overrideUserInterfaceStyle != UIUserInterfaceStyleDark)
+        view.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+
+    static dispatch_once_t once;
+    static id darkOverride;
+    static void (*setOverride)(UIView *, id);
+    dispatch_once(&once, ^{
+        id (*createOption)(NSInteger) = dlsym(RTLD_DEFAULT, "MDSThemeOverrideOptionCreate");
+        setOverride = dlsym(RTLD_DEFAULT, "MDSThemeSetThemeOverrideForView");
+        if (createOption && setOverride) darkOverride = [createOption(1) retain];
+    });
+    if (darkOverride) setOverride(view, darkOverride);
+}
+
+static VoidNoArgIMP gTrayDidLoad, gTrayNavDidMoveToSuperview, gTrayNavDidMoveToWindow;
+
+static void SRLTrayDidLoad(UIViewController *controller, SEL cmd) {
+    controller.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    gTrayDidLoad(controller, cmd);
+    SRLApplyDarkTrayTheme(controller.viewIfLoaded);
+}
+
+// The floating tab bar sets its own app-theme override on both attachments.
+static void SRLTrayNavDidMoveToSuperview(UIView *bar, SEL cmd) {
+    gTrayNavDidMoveToSuperview(bar, cmd);
+    if (bar.superview) SRLApplyDarkTrayTheme(bar);
+}
+
+static void SRLTrayNavDidMoveToWindow(UIView *bar, SEL cmd) {
+    gTrayNavDidMoveToWindow(bar, cmd);
+    if (bar.window) SRLApplyDarkTrayTheme(bar);
+}
+
+static void SRLInstallDarkTrayHooks(void) {
+    if (gTrayDidLoad && gTrayNavDidMoveToSuperview && gTrayNavDidMoveToWindow) return;
+    Class tray = objc_getClass("_TtC23MSGExpressionsMediaTray37MSGExpressionsMediaTrayViewController");
+    if (!tray || !objc_getClass("LSAppDelegate")) return;
+    Class bar = objc_getClass("_TtC23MSGExpressionsMediaTray29MSGExpressionsFloatingNavView");
+    SRLInstallCheckedMethod(tray, "viewDidLoad", "v16@0:8",
+                            (IMP)SRLTrayDidLoad, (void **)&gTrayDidLoad);
+    SRLInstallCheckedMethod(bar, "didMoveToSuperview", "v16@0:8",
+                            (IMP)SRLTrayNavDidMoveToSuperview, (void **)&gTrayNavDidMoveToSuperview);
+    SRLInstallCheckedMethod(bar, "didMoveToWindow", "v16@0:8",
+                            (IMP)SRLTrayNavDidMoveToWindow, (void **)&gTrayNavDidMoveToWindow);
 }
 
 // Messenger 591 checks this before creating MSGScrollGestureView, showing the
@@ -1724,6 +1849,7 @@ static void SRLInstallDisappearingMessageHooks(void) {
 static void SRLInstallLocalPinFallback(void);
 static void SRLInstallHooksIfReady(void) {
     os_unfair_lock_lock(&gInstallLock);
+    SRLInstallDarkTrayHooks();
     SRLInstallDisappearingMessageHooks();
     SRLInstallLocalPinFallback();
     if (!gComposerLayout) {
@@ -1736,6 +1862,8 @@ static void SRLInstallHooksIfReady(void) {
     if (!gComposerStackLayout)
         SRLReplaceMethod(objc_getClass("LSComposerView"), "composerComponentStackViewDidLayoutSubviews",
                          (IMP)SRLComposerStackLayout, (void **)&gComposerStackLayout);
+    SRLInstallCheckedMethod(objc_getClass("LSComposerView"), "setKeyboardBottomInset:",
+        "v24@0:8d16", (IMP)SRLComposerKeyboardInset, (void **)&gComposerKeyboardInset);
     if (!gComposerDidChange)
         SRLReplaceMethod(objc_getClass("LSComposerViewController"), "textViewDidChange:",
                          (IMP)SRLComposerDidChange, (void **)&gComposerDidChange);
@@ -1777,6 +1905,8 @@ static NSInteger SRLSelectedAccent(void) {
 // LightSpeedCore 591 resolves both colorForMDSColor: and the forView: variant
 // through forTraitCollection:. Render only the IDs in its accent table.
 static _Atomic(NSInteger) gMessengerAccentRow = -1;
+static NSInteger gMessengerBadgeAccent;
+static BOOL gMessengerPresencePalette;
 static Class gAppThemeClass, gThreadThemeClass, gLSThreadThemeClass;
 static ptrdiff_t gDefaultChromeOffset = -1;
 static UIColor *(*gOriginalMDSColor)(id, SEL, NSInteger, UITraitCollection *);
@@ -1795,10 +1925,38 @@ static BOOL SRLUsesAppAccent(id theme) {
     return usesDefault && !((BOOL (*)(id, SEL))objc_msgSend)(thread, sel_registerName("hasCustomizedBackground"));
 }
 
+static UIColor *SRLActivityTimeColor(UIColor *accent, id theme, UITraitCollection *traits) {
+    // Lift dark swatches for the small minute count while keeping their hue.
+    if (SRLMDSThemeOption(theme) != 1 || SRLColorLuminance(accent, traits) >= 0.5) return accent;
+    CGFloat hue, saturation;
+    if (![accent getHue:&hue saturation:&saturation brightness:NULL alpha:NULL]) return accent;
+    return [UIColor colorWithHue:hue saturation:MIN(saturation, 0.75) brightness:1 alpha:1];
+}
+
 static UIColor *SRLMessengerColor(id theme, SEL cmd, NSInteger token, UITraitCollection *traits) {
     NSInteger row = atomic_load(&gMessengerAccentRow);
     if (row >= 0) {
+        // MSGThreadRowCell uses badge.accent for the unread timestamp and dot.
+        if (gMessengerBadgeAccent > 0 && token == gMessengerBadgeAccent && SRLUsesAppAccent(theme))
+            return SRLAccentColor(row);
         switch (token) {
+            // MDSAvatarView draws the online dot and the recently-active
+            // label directly into the avatar, each with its own color ID.
+            case 10108: // online dot
+            case 10113: // badge.active
+            case 10037: // recent activity text, e.g. 7′
+            case 10114: { // recent activity background
+                if (!gMessengerPresencePalette || !SRLUsesAppAccent(theme)) break;
+                UIColor *accent = SRLAccentColor(row);
+                if (token == 10037) return SRLActivityTimeColor(accent, theme, traits);
+                if (token == 10114) {
+                    UIColor *background = gOriginalMDSColor(theme, cmd, token, traits);
+                    if (!background) return nil;
+                    if (traits) background = [background resolvedColorWithTraitCollection:traits];
+                    return [accent colorWithAlphaComponent:CGColorGetAlpha(background.CGColor)];
+                }
+                return accent;
+            }
             case 10032:
             case 10036: // app tint
             case 10043: // button.primary
@@ -1858,6 +2016,10 @@ static void SRLInstallMessengerAccent(UIWindow *window) {
     if (![ids isKindOfClass:NSDictionary.class] || ![ids[@"button.primary"] isEqual:@10043] ||
         ![ids[@"icon.accent"] isEqual:@10096] || ![ids[@"icon.selected"] isEqual:@10106]) return;
 
+    NSNumber *badge = ids[@"badge.accent"]; // 10115 on Messenger 591
+    if ([badge isKindOfClass:NSNumber.class]) gMessengerBadgeAccent = badge.integerValue;
+    // Only badge.active is named in the server map for this avatar palette.
+    gMessengerPresencePalette = [ids[@"badge.active"] isEqual:@10113];
     gAppThemeClass = objc_getClass("MDSTheme");
     gThreadThemeClass = objc_getClass("MSGThreadTheme");
     gLSThreadThemeClass = objc_getClass("LSThreadTheme");
@@ -2193,12 +2355,21 @@ static char SRLStickerBatchKey;
 @end
 
 static UIView *SRLStickerGrid(UIView *view) {
-    if (view.hidden || view.alpha < 0.01) return nil;
-    if ([view isKindOfClass:NSClassFromString(@"LSStickerPickerPackCollectionView")]) return view;
-    for (UIView *child in view.subviews) {
+    if (view.hidden || view.alpha < 0.01 || !view.window) return nil;
+    if ([view isKindOfClass:UICollectionView.class]) {
+        for (UICollectionViewCell *cell in ((UICollectionView *)view).visibleCells) {
+            if (![cell isKindOfClass:NSClassFromString(@"LSStickerPickerCollectionViewCell")] &&
+                ![cell isKindOfClass:NSClassFromString(@"MSGStickerListCell")]) continue;
+            CGRect visible = [cell convertRect:cell.bounds toView:view.window];
+            if (CGRectIntersectsRect(visible, view.window.bounds)) return view;
+        }
+    }
+    for (UIView *child in view.subviews.reverseObjectEnumerator) {
         UIView *grid = SRLStickerGrid(child);
         if (grid) return grid;
     }
+    if ([view isKindOfClass:NSClassFromString(@"LSStickerPickerPackCollectionView")] &&
+        CGRectIntersectsRect([view convertRect:view.bounds toView:view.window], view.window.bounds)) return view;
     return nil;
 }
 
@@ -2217,7 +2388,316 @@ static UIView *SRLStickerGrid(UIView *view) {
 }
 @end
 
-@interface SRLLocalPins : UITableViewController <UIDocumentPickerDelegate>
+static UICollectionViewCell *SRLStickerCellAtPoint(UIView *hit, CGPoint point) {
+    for (UIView *view = hit; view; view = view.superview) {
+        if ([view isKindOfClass:UIControl.class]) return nil;
+        if (![view isKindOfClass:UICollectionView.class]) continue;
+        UICollectionView *grid = (UICollectionView *)view;
+        NSIndexPath *path = [grid indexPathForItemAtPoint:[hit.window convertPoint:point toView:grid]];
+        UICollectionViewCell *cell = path ? [grid cellForItemAtIndexPath:path] : nil;
+        if ([cell isKindOfClass:NSClassFromString(@"LSStickerPickerCollectionViewCell")] ||
+            [cell isKindOfClass:NSClassFromString(@"MSGStickerListCell")]) return cell;
+    }
+    return nil;
+}
+
+static UICollectionView *SRLStickerCollection(UIView *cell) {
+    for (UIView *parent = cell.superview; parent; parent = parent.superview) {
+        if ([parent isKindOfClass:UICollectionView.class]) return (UICollectionView *)parent;
+    }
+    return nil;
+}
+
+static BOOL SRLSelectSticker(UICollectionViewCell *cell) {
+    if (!cell.window) return NO;
+    UICollectionView *grid = SRLStickerCollection(cell);
+    NSIndexPath *path = [grid indexPathForCell:cell];
+    id<UICollectionViewDelegate> delegate = grid.delegate;
+    if (!path || grid.dragging || grid.decelerating || grid.isEditing ||
+        ![delegate respondsToSelector:@selector(collectionView:didSelectItemAtIndexPath:)]) return NO;
+    if ([delegate respondsToSelector:@selector(collectionView:shouldSelectItemAtIndexPath:)] &&
+        ![delegate collectionView:grid shouldSelectItemAtIndexPath:path]) return NO;
+    if ([grid cellForItemAtIndexPath:path] != cell) return NO;
+    [delegate collectionView:grid didSelectItemAtIndexPath:path];
+    return YES;
+}
+
+static NSURL *SRLStickerDirectory(void) {
+    NSURL *support = [[NSFileManager defaultManager] URLsForDirectory:NSApplicationSupportDirectory
+                                                           inDomains:NSUserDomainMask].firstObject;
+    return [support URLByAppendingPathComponent:@"W00TStickers" isDirectory:YES];
+}
+
+// Messenger 591 uses the first 16 hex digits of the SHA-256 as the file-friendly
+// ID. Index existing imports once so repeated taps don't scan the whole folder.
+static const NSUInteger SRLStickerKeyLength = 16;
+static NSMutableDictionary<NSString *, NSURL *> *SRLStickerSources(void) {
+    static NSMutableDictionary *sources;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        sources = [[NSMutableDictionary alloc] init];
+        NSURL *directory = SRLStickerDirectory();
+        if (!directory) return;
+        for (NSString *name in [NSFileManager.defaultManager contentsOfDirectoryAtPath:directory.path error:nil]) {
+            if (name.length != CC_SHA256_DIGEST_LENGTH * 2 + 4 || ![name hasSuffix:@".png"]) continue;
+            sources[[name substringToIndex:SRLStickerKeyLength]] = [directory URLByAppendingPathComponent:name];
+        }
+    });
+    return sources;
+}
+
+static BOOL SRLStoreSticker(NSData *png) {
+    NSURL *directory = SRLStickerDirectory();
+    if (!directory || !png.length || png.length > UINT32_MAX) return NO;
+    if (![[NSFileManager defaultManager] createDirectoryAtURL:directory
+                                withIntermediateDirectories:YES attributes:nil error:nil]) return NO;
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(png.bytes, (CC_LONG)png.length, digest);
+    NSMutableString *name = [NSMutableString string];
+    for (NSUInteger i = 0; i < sizeof(digest); i++) [name appendFormat:@"%02x", digest[i]];
+    [name appendString:@".png"];
+    NSURL *file = [directory URLByAppendingPathComponent:name];
+    if (![png writeToURL:file options:NSDataWritingAtomic error:nil]) return NO;
+    NSMutableDictionary *sources = SRLStickerSources();
+    @synchronized (sources) {
+        sources[[name substringToIndex:SRLStickerKeyLength]] = file;
+    }
+    return YES;
+}
+
+// Messenger 591 has no exported constructor for the local asset or the
+// collection update. Use the same model initializers as its cutout editor
+// only for this exact LightSpeedCore image.
+static const uint8_t *SRLStickerCore(void) {
+    Class store = NSClassFromString(@"MSGLocalAssetsStore");
+    Method save = class_getClassMethod(store, sel_registerName("saveWithMailbox:input:onSaveResult:"));
+    Dl_info info;
+    if (!save || !dladdr((void *)method_getImplementation(save), &info)) return NULL;
+    const struct mach_header_64 *header = info.dli_fbase;
+    if (!header || header->magic != MH_MAGIC_64) return NULL;
+    const uint8_t *base = (const uint8_t *)header;
+    if ((uintptr_t)method_getImplementation(save) - (uintptr_t)base != 0x2c61e98) return NULL;
+    const uint8_t uuid[] = {0x4c,0x4c,0x44,0x4a,0x55,0x55,0x31,0x44,0xa1,0x85,0xd7,0xad,0xfd,0xde,0x51,0x37};
+    const struct load_command *cmd = (const struct load_command *)(header + 1);
+    for (uint32_t i = 0; i < header->ncmds; i++) {
+        if (cmd->cmd == LC_UUID) {
+            if (memcmp(((const struct uuid_command *)cmd)->uuid, uuid, sizeof(uuid))) return NULL;
+            if (memcmp(base + 0x4326068, "\xfd\x7b\xbf\xa9\x28\x9c\xf3\x96", 8) ||
+                memcmp(base + 0x431f9f8, "\xf8\x5f\xbc\xa9\xf6\x57\x01\xa9", 8) ||
+                memcmp(base + 0xf6ef24, "\x42\xbf\x03\xf0\x42\x00\x0b\x91", 8)) return NULL;
+            return base;
+        }
+        cmd = (const struct load_command *)((const uint8_t *)cmd + cmd->cmdsize);
+    }
+    return NULL;
+}
+
+// Generated MSGModel accessors and the media bundle initializer in Messenger 591.
+@interface NSObject (SRLStickerModels)
++ (id)identifierForStickerData:(NSData *)png fileNameFriendly:(BOOL)friendly;
+- (NSString *)remodelTypeName;
+- (id)objectValueAtFieldIndex:(NSUInteger)index;
+- (void)setObjectValue:(id)value forFieldIndex:(NSUInteger)index;
+- (id)stickerSendModel;
+- (id)stickerId;
+- (id)initWithMediaURL:(NSURL *)url fallbackURLPath:(NSString *)path urlExpirationTimestampMs:(int64_t)expiry;
+@end
+
+static id SRLStickerIdentifier(NSData *png) {
+    Class identifiers = NSClassFromString(@"MSGCustomStickerIdentifier");
+    if (!png.length || ![identifiers respondsToSelector:@selector(identifierForStickerData:fileNameFriendly:)]) return nil;
+    return [identifiers identifierForStickerData:png fileNameFriendly:YES];
+}
+
+static NSString *SRLStickerKey(id identifier) {
+    if (![identifier respondsToSelector:@selector(remodelTypeName)] ||
+        ![identifier respondsToSelector:@selector(objectValueAtFieldIndex:)] ||
+        ![[identifier remodelTypeName] isEqualToString:@"MSGStickerIdentifierAlphanumeric"]) return nil;
+    id key = [identifier objectValueAtFieldIndex:0];
+    return [key isKindOfClass:NSString.class] && [key length] ? key : nil;
+}
+
+static NSURL *SRLStickerSendURL(NSString *key) {
+    if (key.length != SRLStickerKeyLength) return nil;
+    NSDictionary *sources = SRLStickerSources();
+    NSURL *file = nil;
+    @synchronized (sources) {
+        file = [[sources[key.lowercaseString] retain] autorelease];
+    }
+    if (!file) return nil;
+    NSData *png = [NSData dataWithContentsOfURL:file options:NSDataReadingMappedIfSafe error:nil];
+    if (![key isEqualToString:SRLStickerKey(SRLStickerIdentifier(png))]) return nil;
+
+    // The native uploader opens the URL asynchronously. Overlapping taps
+    // need independent files, even when the picker reuses its send model.
+    NSString *temporary = [NSUUID.UUID.UUIDString stringByAppendingPathExtension:@"png"];
+    NSURL *url = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:temporary]];
+    if (![png writeToURL:url options:NSDataWritingWithoutOverwriting error:nil]) return nil;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3600LL * NSEC_PER_SEC),
+                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        [NSFileManager.defaultManager removeItemAtURL:url error:nil];
+    });
+    return url;
+}
+
+static id SRLStickerInputForSend(id required) {
+    if (![required isKindOfClass:NSClassFromString(@"MSGSendMessageStickerRequiredInput")]) return required;
+    id model = [required stickerSendModel];
+    if (![model isKindOfClass:NSClassFromString(@"MSGStickerSendModel")]) return required;
+    NSURL *url = SRLStickerSendURL(SRLStickerKey([model stickerId]));
+    if (!url) return required;
+
+    id bundle = [[[NSClassFromString(@"LSMediaURLInfoBundle") alloc] initWithMediaURL:url
+        fallbackURLPath:nil urlExpirationTimestampMs:0] autorelease];
+    id sendModel = [[model copy] autorelease];
+    id sendInput = [[required copy] autorelease];
+    if (!bundle || !sendModel || sendModel == model || !sendInput || sendInput == required) return required;
+    // Field indices are specific to the checked 591 image. Keep the original
+    // sticker ID for Favorites and Recents, replacing only this send's asset.
+    [sendModel setObjectValue:bundle forFieldIndex:3]; // staticInfoBundle
+    [sendModel setObjectValue:@"image/png" forFieldIndex:4]; // staticMimeType
+    [sendInput setObjectValue:sendModel forFieldIndex:0]; // stickerSendModel
+    return sendInput;
+}
+
+static void (*SRLNativeSendSticker)(id, SEL, id, id, id);
+static void SRLSendSticker(id cls, SEL cmd, id input, id required, id optional) {
+    SRLNativeSendSticker(cls, cmd, input, SRLStickerInputForSend(required), optional);
+}
+
+static void SRLInstallStickerSend(void) {
+    if (SRLNativeSendSticker || !SRLStickerCore()) return;
+    Class bundle = NSClassFromString(@"LSMediaURLInfoBundle");
+    if (![bundle instancesRespondToSelector:@selector(initWithMediaURL:fallbackURLPath:urlExpirationTimestampMs:)]) return;
+    SRLInstallCheckedMethod(object_getClass(objc_getClass("MSGThreadMessageSendStickerHelper")),
+        "sendMessageWithSticker:stickerRequiredInput:stickerOptionalInput:", "v40@0:8@16@24@32",
+        (IMP)SRLSendSticker, (void **)&SRLNativeSendSticker);
+    if (SRLNativeSendSticker) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ SRLStickerSources(); });
+    }
+}
+
+static NSString *SRLStickerCellKey(UICollectionViewCell *cell) {
+    Class pickerCell = NSClassFromString(@"LSStickerPickerCollectionViewCell");
+    if (![cell isKindOfClass:pickerCell]) return nil;
+    Ivar context = class_getInstanceVariable(pickerCell, "_stickerPickerCellContext");
+    const char *type = context ? ivar_getTypeEncoding(context) : NULL;
+    const char prefix[] = "{MSGStickerPickerCellContext=\"stickerId\"@\"MSGStickerIdentifier\"";
+    if (!type || strncmp(type, prefix, sizeof(prefix) - 1)) return nil;
+    id identifier = nil;
+    memcpy(&identifier, (const uint8_t *)cell + ivar_getOffset(context), sizeof(identifier));
+    return SRLStickerKey(identifier);
+}
+
+static UICollectionViewCell *SRLMatchingSticker(UICollectionView *grid, NSData *png, NSString *key) {
+    if (![grid isKindOfClass:UICollectionView.class] || !grid.window || grid.hidden || !png.length) return nil;
+    // A second copy in Recents and resized thumbnails still identify the same import.
+    NSArray *cells = grid.visibleCells;
+    if (key) {
+        for (UICollectionViewCell *cell in cells) {
+            if ([key isEqualToString:SRLStickerCellKey(cell)]) return cell;
+        }
+    }
+    // Artwork without a native ID must have one unambiguous match.
+    UICollectionViewCell *match = nil;
+    for (UICollectionViewCell *cell in cells) {
+        @autoreleasepool {
+            NSMutableArray *images = [NSMutableArray array];
+            SRLCollectStickerArtwork(cell, images);
+            if (images.count != 1 || ![png isEqualToData:UIImagePNGRepresentation(images.firstObject)]) continue;
+            if (key && SRLStickerCellKey(cell)) continue; // A different native ID takes precedence over matching pixels.
+            if (match) return nil;
+            match = cell;
+        }
+    }
+    return match;
+}
+
+static id SRLStickerMailbox(UICollectionView *grid, int32_t *type) {
+    // The document picker may temporarily detach the chat from its window.
+    if (![grid isKindOfClass:UICollectionView.class]) return nil;
+    id owner = grid.delegate;
+    if (![owner isKindOfClass:NSClassFromString(@"LSStickerPickerPackCollectionController")]) {
+        UIResponder *responder = grid;
+        while (responder && ![responder isKindOfClass:NSClassFromString(@"LSStickerPickerViewController")])
+            responder = responder.nextResponder;
+        owner = responder;
+    }
+    if (!owner) return nil;
+    Ivar mailbox = class_getInstanceVariable([owner class], "_mailbox");
+    Ivar kind = class_getInstanceVariable([owner class], "_mailboxType");
+    if (!mailbox || !kind || ivar_getTypeEncoding(mailbox)[0] != '@' ||
+        strcmp(ivar_getTypeEncoding(kind), "i")) return nil;
+    memcpy(type, (const uint8_t *)owner + ivar_getOffset(kind), sizeof(*type));
+    id value = object_getIvar(owner, mailbox);
+    return [value isKindOfClass:NSClassFromString(@"MBAMailbox")] ? value : nil;
+}
+
+// Each generated model uses its own dispatch_once block to register the
+// field selectors before calling the MSGModel factory.
+static id SRLStickerSaveInput(const uint8_t *base, NSString *key, NSData *png) {
+    dispatch_once((dispatch_once_t *)(base + 0x99e2fd0), (dispatch_block_t)(base + 0x806b838));
+    dispatch_once((dispatch_once_t *)(base + 0x9a64fb8), (dispatch_block_t)(base + 0x83780e0));
+    Class assetClass = *(Class const *)(base + 0x99e2fc8);
+    Class inputClass = *(Class const *)(base + 0x9a64fb0);
+    SEL newAsset = sel_registerName("newADTModelWithInfo:adtInfo:");
+    SEL newInput = sel_registerName("newWithModelInfo:");
+    SEL put = sel_registerName("setObjectValue:forFieldIndex:");
+    if (![assetClass respondsToSelector:newAsset] || ![inputClass respondsToSelector:newInput] ||
+        ![assetClass instancesRespondToSelector:put] || ![inputClass instancesRespondToSelector:put]) return nil;
+    id asset = ((id (*)(id, SEL, const void *, const void *))objc_msgSend)(
+        assetClass, newAsset, base + 0x806b7d8, base + 0x806b828);
+    if (!asset) return nil;
+    id input = ((id (*)(id, SEL, const void *))objc_msgSend)(inputClass, newInput, base + 0x8378090);
+    [asset setObjectValue:png forFieldIndex:0];
+    [input setObjectValue:key forFieldIndex:0];
+    [input setObjectValue:asset forFieldIndex:1];
+    [asset release];
+    return [input autorelease];
+}
+
+typedef void (^SRLStickerCompletion)(BOOL);
+
+static void SRLFavoriteSticker(const uint8_t *base, id mailbox, int32_t mailboxType,
+                               NSData *png, CGFloat scale, SRLStickerCompletion finish) {
+    SEL context = sel_registerName("authDataContext");
+    id identifier = SRLStickerIdentifier(png);
+    NSString *key = SRLStickerKey(identifier);
+    if (!key || ![mailbox respondsToSelector:context]) {
+        finish(NO);
+        return;
+    }
+    id input = SRLStickerSaveInput(base, key, png);
+    if (!input) {
+        finish(NO);
+        return;
+    }
+    SRLStickerCompletion saved = ^(BOOL ok) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            id dataContext = ok ? ((id (*)(id, SEL))objc_msgSend)(mailbox, context) : nil;
+            if (!dataContext) {
+                finish(NO);
+                return;
+            }
+            // Same favorite operation and display sizes as the native long-press menu.
+            id (*favorite)(int32_t, int32_t, double) = (void *)(base + 0x4326068);
+            id (*makeUpdate)(int32_t, id, id, SRLStickerCompletion) = (void *)(base + 0x431f9f8);
+            void (*submit)(id, id) = (void *)(base + 0xf6ef24);
+            id operation = favorite(192, 64, scale);
+            id update = operation ? makeUpdate(mailboxType, identifier, operation, finish) : nil;
+            if (update) submit(dataContext, update);
+            else finish(NO);
+        });
+    };
+    SEL save = sel_registerName("saveWithMailbox:input:onSaveResult:");
+    ((void (*)(id, SEL, id, id, SRLStickerCompletion))objc_msgSend)(
+        NSClassFromString(@"MSGLocalAssetsStore"), save, mailbox, input, saved);
+}
+
+@interface SRLLocalPins : UITableViewController <UIDocumentPickerDelegate, UIGestureRecognizerDelegate>
+@property(nonatomic, retain) NSObject *favoriteRequest;
+@property(nonatomic, assign) NSUInteger stickerRevision;
+@property(nonatomic, retain) UIView *savedStickerRow;
 @property(nonatomic, retain) NSHashTable *stickerGrid;
 @property(nonatomic, assign) BOOL collectedBatch;
 @property(nonatomic, copy) NSArray *stickerImages;
@@ -2228,6 +2708,28 @@ static UIView *SRLStickerGrid(UIView *view) {
 @end
 
 @implementation SRLLocalPins
++ (BOOL)gestureRecognizer:(UIGestureRecognizer *)gesture shouldReceiveTouch:(UITouch *)touch {
+    UIWindow *window = touch.window;
+    UICollectionViewCell *cell = SRLStickerCellAtPoint(touch.view, [touch locationInView:window]);
+    if (!cell) return NO;
+    UICollectionView *grid = SRLStickerCollection(cell);
+    // Leave ordinary taps to UIKit whenever the picker already handles selection.
+    if (grid.isEditing || grid.dragging || grid.decelerating || grid.allowsSelection) return NO;
+    NSHashTable *target = [NSHashTable weakObjectsHashTable];
+    [target addObject:cell];
+    objc_setAssociatedObject(gesture, @selector(sendStickerTap:), target, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return YES;
+}
+
++ (void)sendStickerTap:(UITapGestureRecognizer *)tap {
+    UIWindow *window = (UIWindow *)tap.view;
+    CGPoint point = [tap locationInView:window];
+    UICollectionViewCell *cell = SRLStickerCellAtPoint([window hitTest:point withEvent:nil], point);
+    NSHashTable *target = objc_getAssociatedObject(tap, _cmd);
+    if (!cell || cell != target.anyObject || SRLStickerCollection(cell).allowsSelection) return;
+    SRLSelectSticker(cell);
+}
+
 + (void)openInboxPins:(UIButton *)button {
     UIViewController *host = button.window.rootViewController;
     while (host.presentedViewController) host = host.presentedViewController;
@@ -2238,6 +2740,8 @@ static UIView *SRLStickerGrid(UIView *view) {
 }
 - (void)dealloc {
     [_stickerImages release];
+    [_savedStickerRow release];
+    [_favoriteRequest release];
     [_stickerGrid release];
     [_stickerExportRoot release];
     [_threadKey release];
@@ -2256,10 +2760,10 @@ static UIView *SRLStickerGrid(UIView *view) {
         ([host isKindOfClass:[UINavigationController class]] &&
          [[(UINavigationController *)host topViewController] isKindOfClass:self])) return;
     UIView *hit = [window hitTest:[press locationInView:window] withEvent:nil];
-    UIViewController *thread = SRLFindThreadVCForView(hit);
+    UIView *grid = SRLStickerGrid(window);
+    UIViewController *thread = SRLFindThreadVCForView(grid) ?: SRLFindThreadVCForView(hit);
     SRLLocalPins *list = [[[self alloc] initWithStyle:UITableViewStyleInsetGrouped] autorelease];
     NSMutableArray *images = [NSMutableArray array];
-    UIView *grid = SRLStickerGrid(window);
     SRLCollectStickerArtwork(grid ?: window, images);
     if (grid) {
         list.stickerGrid = [NSHashTable weakObjectsHashTable];
@@ -2301,14 +2805,212 @@ static UIView *SRLStickerGrid(UIView *view) {
         self.navigationItem.leftBarButtonItem = [[[UIBarButtonItem alloc]
             initWithBarButtonSystemItem:UIBarButtonSystemItemAdd target:self action:@selector(addPin)] autorelease];
     [self.tableView registerClass:UITableViewCell.class forCellReuseIdentifier:@"pin"];
+    UIStackView *actions = [[[UIStackView alloc] init] autorelease];
+    actions.axis = UILayoutConstraintAxisVertical;
+    actions.distribution = UIStackViewDistributionFillEqually;
+    if (self.stickerGrid.anyObject && self.stickerImages.count && !self.collectedBatch) {
+        UIScrollView *strip = [[[UIScrollView alloc] init] autorelease];
+        CGFloat x = 12;
+        for (UIImage *image in self.stickerImages) {
+            UIButton *item = [UIButton buttonWithType:UIButtonTypeCustom];
+            item.frame = CGRectMake(x, 2, 48, 48);
+            item.imageView.contentMode = UIViewContentModeScaleAspectFit;
+            item.accessibilityLabel = @"Gửi sticker";
+            [item setImage:image forState:UIControlStateNormal];
+            [item addTarget:self action:@selector(chooseVisibleSticker:) forControlEvents:UIControlEventTouchUpInside];
+            [strip addSubview:item];
+            x += 56;
+        }
+        strip.contentSize = CGSizeMake(x, 52);
+        [actions addArrangedSubview:strip];
+    }
     if (self.stickerImages.count) {
         UIButton *backup = [UIButton buttonWithType:UIButtonTypeSystem];
-        backup.frame = CGRectMake(0, 0, self.tableView.bounds.size.width, 52);
         [backup setTitle:[NSString stringWithFormat:@"Lưu sticker (%lu)", (unsigned long)self.stickerImages.count]
                 forState:UIControlStateNormal];
         [backup addTarget:self action:@selector(chooseStickerGroup) forControlEvents:UIControlEventTouchUpInside];
-        self.tableView.tableHeaderView = backup;
+        [actions addArrangedSubview:backup];
     }
+    UIButton *send = [UIButton buttonWithType:UIButtonTypeSystem];
+    [send setTitle:self.stickerGrid.anyObject ? @"Thêm PNG vào Yêu thích…" : @"Thêm PNG trên thiết bị…"
+          forState:UIControlStateNormal];
+    [send addTarget:self action:@selector(openStickerFile) forControlEvents:UIControlEventTouchUpInside];
+    [actions addArrangedSubview:send];
+    actions.frame = CGRectMake(0, 0, self.tableView.bounds.size.width, 52 * actions.arrangedSubviews.count);
+    self.tableView.tableHeaderView = actions;
+    [self reloadSavedStickers];
+}
+
+- (void)reloadSavedStickers {
+    NSUInteger revision = ++self.stickerRevision;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSURL *directory = SRLStickerDirectory();
+        NSArray *files = directory ? [[NSFileManager defaultManager] contentsOfDirectoryAtURL:directory
+            includingPropertiesForKeys:@[NSURLContentModificationDateKey] options:NSDirectoryEnumerationSkipsHiddenFiles
+            error:nil] : nil;
+        files = [files sortedArrayUsingComparator:^NSComparisonResult(NSURL *a, NSURL *b) {
+            NSDate *first = nil, *second = nil;
+            [a getResourceValue:&first forKey:NSURLContentModificationDateKey error:nil];
+            [b getResourceValue:&second forKey:NSURLContentModificationDateKey error:nil];
+            return first && second ? [second compare:first] : NSOrderedSame;
+        }];
+        NSMutableArray *items = [NSMutableArray array];
+        for (NSURL *file in files) {
+            @autoreleasepool {
+                if (![file.pathExtension isEqualToString:@"png"]) continue;
+                UIImage *image = [UIImage imageWithContentsOfFile:file.path];
+                UIImage *thumb = [image imageByPreparingThumbnailOfSize:CGSizeMake(144, 144)];
+                if (thumb) [items addObject:@[file, thumb]];
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (self.stickerRevision != revision) return;
+            UIStackView *actions = (UIStackView *)self.tableView.tableHeaderView;
+            [self.savedStickerRow removeFromSuperview];
+            self.savedStickerRow = nil;
+            if (items.count) {
+                UIScrollView *strip = [[[UIScrollView alloc] init] autorelease];
+                UILabel *label = [[[UILabel alloc] initWithFrame:CGRectMake(8, 0, 90, 52)] autorelease];
+                label.text = @"Sticker trên thiết bị";
+                label.numberOfLines = 2;
+                label.font = [UIFont preferredFontForTextStyle:UIFontTextStyleCaption1];
+                [strip addSubview:label];
+                CGFloat x = 100;
+                for (NSArray *entry in items) {
+                    NSURL *file = entry.firstObject;
+                    UIButton *item = [UIButton buttonWithType:UIButtonTypeCustom];
+                    item.frame = CGRectMake(x, 2, 48, 48);
+                    item.imageView.contentMode = UIViewContentModeScaleAspectFit;
+                    item.accessibilityLabel = @"Gửi hoặc thêm sticker vào Yêu thích";
+                    [item setImage:entry.lastObject forState:UIControlStateNormal];
+                    objc_setAssociatedObject(item, @selector(sendSavedSticker:), file, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                    [item addTarget:self action:@selector(sendSavedSticker:) forControlEvents:UIControlEventTouchUpInside];
+                    [strip addSubview:item];
+                    x += 56;
+                }
+                strip.contentSize = CGSizeMake(x, 52);
+                self.savedStickerRow = strip;
+                [actions insertArrangedSubview:strip atIndex:0];
+            }
+            actions.frame = CGRectMake(0, 0, self.tableView.bounds.size.width, 52 * actions.arrangedSubviews.count);
+            self.tableView.tableHeaderView = actions;
+        });
+    });
+}
+
+- (void)addPNGToFavorites:(NSData *)png {
+    if (self.favoriteRequest) return;
+    const uint8_t *base = SRLStickerCore();
+    if (!base) {
+        self.navigationItem.prompt = @"Bản Messenger này chưa hỗ trợ nhập vào Yêu thích.";
+        return;
+    }
+    int32_t mailboxType = 0;
+    id mailbox = SRLStickerMailbox(self.stickerGrid.anyObject, &mailboxType);
+    if (!mailbox) {
+        self.navigationItem.prompt = @"Mở bảng sticker trong chat rồi nhấn giữ hai ngón tay.";
+        return;
+    }
+    Class gating = NSClassFromString(@"MSGGeneratedStickersGating");
+    SEL canCreate = sel_registerName("canCreateCustomStickersWithMailbox:");
+    if (![gating respondsToSelector:canCreate] || !((BOOL (*)(id, SEL, id))objc_msgSend)(gating, canCreate, mailbox)) {
+        self.navigationItem.prompt = @"Messenger chưa cho phép tạo sticker ở đây.";
+        return;
+    }
+    NSObject *request = [[[NSObject alloc] init] autorelease];
+    self.favoriteRequest = request;
+    self.navigationItem.prompt = @"Đang thêm vào Yêu thích…";
+    CGFloat scale = self.traitCollection.displayScale;
+    NSHashTable *observers = [NSHashTable weakObjectsHashTable];
+    [observers addObject:self];
+    SRLStickerCompletion finish = ^(BOOL ok) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            SRLLocalPins *list = observers.anyObject;
+            if (list.favoriteRequest != request) return;
+            list.favoriteRequest = nil;
+            list.navigationItem.prompt = ok ? @"Đã thêm vào Yêu thích. Chạm sticker trong chat để gửi."
+                                            : @"Messenger chưa xác nhận thêm vào Yêu thích.";
+        });
+    };
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (((SRLLocalPins *)observers.anyObject).favoriteRequest == request) finish(NO);
+    });
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            SRLFavoriteSticker(base, mailbox, mailboxType, png, scale, finish);
+        }
+    });
+}
+
+- (void)sendSavedSticker:(UIButton *)sender {
+    if (self.favoriteRequest) return;
+    NSURL *file = objc_getAssociatedObject(sender, _cmd);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSData *png = [NSData dataWithContentsOfURL:file];
+        UIImage *image = png.length ? [UIImage imageWithData:png] : nil;
+        NSString *key = image && SRLStickerCore() ? SRLStickerKey(SRLStickerIdentifier(png)) : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!self.viewIfLoaded.window || self.presentedViewController) return;
+            if (!image) {
+                [self reloadSavedStickers];
+                return;
+            }
+            UICollectionView *grid = self.stickerGrid.anyObject;
+            UICollectionViewCell *cell = SRLMatchingSticker(grid, png, key);
+            if (grid && !cell) [self addPNGToFavorites:png];
+            else [self offerSticker:image png:png key:key cell:cell];
+        });
+    });
+}
+
+- (void)openStickerFile {
+    if (self.favoriteRequest) return;
+    UIDocumentPickerViewController *picker = [[[UIDocumentPickerViewController alloc]
+        initWithDocumentTypes:@[@"public.png"] inMode:UIDocumentPickerModeImport] autorelease];
+    picker.delegate = self;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)chooseVisibleSticker:(UIButton *)sender {
+    UIImage *image = sender.currentImage;
+    NSData *png = UIImagePNGRepresentation(image);
+    UICollectionViewCell *cell = SRLMatchingSticker(self.stickerGrid.anyObject, png, nil);
+    NSString *key = cell && SRLStickerCore() ? SRLStickerCellKey(cell) : nil;
+    [self offerSticker:image png:png key:key cell:cell];
+}
+
+static void SRLShareSticker(UIViewController *host, UIImage *image) {
+    if (!host.viewIfLoaded.window || host.presentedViewController) return;
+    UIActivityViewController *share = [[[UIActivityViewController alloc]
+        initWithActivityItems:@[image] applicationActivities:nil] autorelease];
+    share.popoverPresentationController.sourceView = host.view;
+    share.popoverPresentationController.sourceRect = host.view.bounds;
+    [host presentViewController:share animated:YES completion:nil];
+}
+
+- (void)offerSticker:(UIImage *)image png:(NSData *)png key:(NSString *)key cell:(UICollectionViewCell *)cell {
+    UICollectionView *grid = self.stickerGrid.anyObject;
+    UIViewController *host = self.navigationController.presentingViewController;
+    if (!cell || !host || ![grid.delegate respondsToSelector:@selector(collectionView:didSelectItemAtIndexPath:)]) {
+        SRLShareSticker(self, image);
+        return;
+    }
+    UIAlertController *menu = [UIAlertController alertControllerWithTitle:@"Gửi sticker vào cuộc trò chuyện đang mở?"
+        message:self.threadName preferredStyle:UIAlertControllerStyleAlert];
+    [menu addAction:[UIAlertAction actionWithTitle:@"Gửi" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [host dismissViewControllerAnimated:YES completion:^{
+            NSString *currentKey = SRLThreadKeyStringForVC(SRLFindThreadVCForView(grid));
+            if ((!self.threadKey || [self.threadKey isEqualToString:currentKey]) &&
+                host.viewIfLoaded.window && !host.presentedViewController) {
+                UICollectionViewCell *current = SRLMatchingSticker(grid, png, key);
+                BOOL sameSticker = current == cell || (key && [key isEqualToString:SRLStickerCellKey(current)]);
+                if (sameSticker && SRLSelectSticker(current)) return;
+            }
+            SRLShareSticker(host, image);
+        }];
+    }]];
+    [menu addAction:[UIAlertAction actionWithTitle:@"Hủy" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:menu animated:YES completion:nil];
 }
 
 - (void)showMessengerColors {
@@ -2427,7 +3129,24 @@ static UIView *SRLStickerGrid(UIView *view) {
 }
 
 - (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
-    [self clearStickerExport];
+    if (self.stickerExportRoot) {
+        [self clearStickerExport];
+        return;
+    }
+    NSURL *file = urls.firstObject;
+    if (!file) return;
+    BOOL importFavorite = self.stickerGrid.anyObject != nil;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSData *png = [NSData dataWithContentsOfURL:file];
+        UIImage *image = png.length ? [UIImage imageWithData:png] : nil;
+        BOOL stored = image && SRLStoreSticker(png);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (stored) [self reloadSavedStickers];
+            if (!image) self.navigationItem.prompt = @"Không đọc được ảnh PNG đã chọn.";
+            else if (importFavorite) [self addPNGToFavorites:png];
+            else self.navigationItem.prompt = stored ? @"Đã lưu trên thiết bị." : @"Không lưu được ảnh.";
+        });
+    });
 }
 
 - (void)closePins {
@@ -2531,8 +3250,15 @@ static void SRLAttachLocalPicker(UIWindow *window) {
         return;
     }
     if (!window || window.windowLevel != UIWindowLevelNormal || !window.rootViewController) return;
+    SRLInstallStickerSend();
     SRLInstallMessengerAccent(window);
     if (objc_getAssociatedObject(window, &SRLPinGestureKey)) return;
+    UITapGestureRecognizer *stickerTap = [[UITapGestureRecognizer alloc]
+        initWithTarget:SRLLocalPins.class action:@selector(sendStickerTap:)];
+    stickerTap.delegate = (id<UIGestureRecognizerDelegate>)SRLLocalPins.class;
+    stickerTap.cancelsTouchesInView = NO;
+    [window addGestureRecognizer:stickerTap];
+    [stickerTap release];
     UILongPressGestureRecognizer *press = [[UILongPressGestureRecognizer alloc]
         initWithTarget:SRLLocalPins.class action:@selector(show:)];
     press.numberOfTouchesRequired = 2;
@@ -2990,6 +3716,13 @@ static void SRLInit(void) {
                 [NSBundle.mainBundle.executablePath.lastPathComponent isEqualToString:@"Messenger"] ||
                 objc_getClass("LSAppDelegate")) {
                 dispatch_async(dispatch_get_main_queue(), ^{
+                    for (NSNotificationName name in @[UIKeyboardWillShowNotification, UIKeyboardWillHideNotification,
+                                                      UIKeyboardWillChangeFrameNotification]) {
+                        [[NSNotificationCenter defaultCenter] addObserverForName:name object:nil
+                            queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
+                                SRLKeyboardFrameWillChange(note);
+                            }];
+                    }
                     [[NSNotificationCenter defaultCenter] addObserverForName:UITextViewTextDidBeginEditingNotification
                         object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
                             UITextView *input = note.object;
