@@ -28,9 +28,11 @@ LDFLAGS := -dynamiclib \
            -L"$(SDK_PATH)/usr/lib/swift" \
            -framework CoreFoundation \
            -framework CoreGraphics \
+           -framework ImageIO \
            -framework Foundation \
            -framework QuartzCore \
            -framework UIKit \
+           -framework UniformTypeIdentifiers \
            -lobjc
 
 ANTI_LDFLAGS := -dynamiclib \
@@ -58,7 +60,7 @@ LAYOUT_LDFLAGS := -dynamiclib \
 
 all: $(OUT_DYLIB) $(ANTI_DYLIB) $(LAYOUT_DYLIB)
 
-$(OUT_DIR)/Tweak.o: Tweak.m W00TAccent.h Makefile
+$(OUT_DIR)/Tweak.o: Tweak.m W00TAccent.h W00TPerformance.h Makefile
 	@test -n "$(SDK_PATH)" || (echo "Error: iOS SDK not found. Run on macOS with Xcode or set SDK_PATH." && exit 1)
 	@mkdir -p $(OUT_DIR)
 	$(CLANG) $(CFLAGS) -fblocks -c $< -o $@
