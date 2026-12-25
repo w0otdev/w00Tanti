@@ -13,6 +13,7 @@
 #import <mach-o/dyld.h>
 #import <os/lock.h>
 #import <math.h>
+#import <stdatomic.h>
 #import <stdint.h>
 
 #if __has_feature(objc_arc)
@@ -1470,7 +1471,7 @@ static void SRLComposerStackLayout(id bar, SEL cmd) {
 static VoidObjIMP gComposerDidChange = NULL;
 static void SRLComposerDidChange(id controller, SEL cmd, id input);
 
-static void SRLInstallPinMethod(Class cls, const char *name, const char *encoding,
+static void SRLInstallCheckedMethod(Class cls, const char *name, const char *encoding,
                                     IMP replacement, void **original) {
     if (!cls || *original) return;
     SEL sel = sel_registerName(name);
@@ -1507,8 +1508,15 @@ static void SRLImageAddedCallback(const struct mach_header *mh, intptr_t vmaddr_
     SRLInstallHooksIfReady();
 }
 
-// Local UIKit accent. Keep the original tint separately for each window.
-static NSString * const SRLAccentKey = @"SRLLocalAccent_v1";
+// Messenger uses semantic MDS colors. Facebook uses the window's UIKit tint.
+static BOOL SRLIsFacebookApp(void) {
+    return [NSBundle.mainBundle.executablePath.lastPathComponent isEqualToString:@"Facebook"];
+}
+
+static NSString *SRLAccentKey(void) {
+    return SRLIsFacebookApp() ? @"SRLLocalAccent_v1" : @"W00TLocalMessengerAccent_v2";
+}
+
 static char SRLAccentGestureKey, SRLOriginalTintKey;
 static const struct { NSString *name; unsigned rgb; } SRLAccents[] = {
     {@"Xanh da trời của Facebook", 0x1A78F4},
@@ -1536,14 +1544,132 @@ static UIColor *SRLAccentColor(NSInteger row) {
 }
 
 static NSInteger SRLSelectedAccent(void) {
-    NSInteger value = [[NSUserDefaults standardUserDefaults] integerForKey:SRLAccentKey];
+    NSInteger value = [[NSUserDefaults standardUserDefaults] integerForKey:SRLAccentKey()];
     return value > 0 && value <= SRLAccentCount ? value - 1 : -1;
+}
+
+// LightSpeedCore 591 resolves both colorForMDSColor: and the forView: variant
+// through forTraitCollection:. Render only the IDs in its accent table.
+static _Atomic(NSInteger) gMessengerAccentRow = -1;
+static Class gAppThemeClass, gThreadThemeClass, gLSThreadThemeClass;
+static ptrdiff_t gDefaultChromeOffset = -1;
+static UIColor *(*gOriginalMDSColor)(id, SEL, NSInteger, UITraitCollection *);
+static id (*gOriginalMDSViewKey)(id, SEL, UIView *);
+static id (*gOriginalMDSKey)(id, SEL);
+
+static BOOL SRLUsesAppAccent(id theme) {
+    if (object_getClass(theme) == gAppThemeClass) return YES;
+    if (object_getClass(theme) != gThreadThemeClass || gDefaultChromeOffset < 0) return NO;
+    id thread = ((id (*)(id, SEL))objc_msgSend)(theme, sel_registerName("threadTheme"));
+    if (![thread isKindOfClass:gLSThreadThemeClass]) return NO;
+    // The default thread factory sets this marker. Custom colors and wallpapers
+    // belong to the conversation, even when its background is a solid color.
+    BOOL usesDefault = NO;
+    memcpy(&usesDefault, (const uint8_t *)thread + gDefaultChromeOffset, sizeof(usesDefault));
+    return usesDefault && !((BOOL (*)(id, SEL))objc_msgSend)(thread, sel_registerName("hasCustomizedBackground"));
+}
+
+static UIColor *SRLMessengerColor(id theme, SEL cmd, NSInteger token, UITraitCollection *traits) {
+    NSInteger row = atomic_load(&gMessengerAccentRow);
+    if (row >= 0) {
+        switch (token) {
+            case 10032:
+            case 10036: // app tint
+            case 10043: // button.primary
+            case 10044: // translucent primary
+            case 10096: // icon.accent
+            case 10097:
+            case 10106: // icon.selected
+            case 10128:
+            case 10129:
+                if (SRLUsesAppAccent(theme)) {
+                    UIColor *color = SRLAccentColor(row);
+                    return token == 10044 ? [color colorWithAlphaComponent:38.0 / 255.0] : color;
+                }
+                break;
+        }
+    }
+    return gOriginalMDSColor(theme, cmd, token, traits);
+}
+
+// Preserve the native light/dark and accessibility distinctions when caching
+// rendered icons. View keys can be opaque NSCopying values or strings.
+static id SRLAccentCacheKey(id theme, id key) {
+    NSInteger row = atomic_load(&gMessengerAccentRow);
+    if (row < 0 || !key || !SRLUsesAppAccent(theme)) return key;
+    if ([key isKindOfClass:NSString.class]) return [key stringByAppendingFormat:@"-w00t-%ld", (long)row];
+    if ([key isKindOfClass:objc_getClass("MDSThemeValueCacheKey")]) return @[key, @(row)];
+    return key;
+}
+
+static id SRLMessengerViewKey(id theme, SEL cmd, UIView *view) {
+    return SRLAccentCacheKey(theme, gOriginalMDSViewKey(theme, cmd, view));
+}
+
+static id SRLMessengerKey(id theme, SEL cmd) {
+    return SRLAccentCacheKey(theme, gOriginalMDSKey(theme, cmd));
+}
+
+static void SRLRefreshMessengerAccent(UIWindow *window) {
+    if (!window.rootViewController || window.windowLevel != UIWindowLevelNormal) return;
+    for (NSString *name in @[@"mds_setNeedsThemeUpdateRecursively:", @"mds_updateThemeIfNeededRecursively:"]) {
+        SEL action = NSSelectorFromString(name);
+        Method method = class_getInstanceMethod(object_getClass(window), action);
+        if (method && !strcmp(method_getTypeEncoding(method), "v20@0:8B16"))
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(window, action, YES);
+    }
+}
+
+// Install on the main thread once the UI is loaded. Verify the host's semantic
+// color map before using the numeric IDs, including on repackaged builds.
+static void SRLInstallMessengerAccent(UIWindow *window) {
+    if (gOriginalMDSColor || SRLIsFacebookApp()) return;
+    Class colors = objc_getClass("MDSColorBloks");
+    SEL map = sel_registerName("serverStringToMDSColorDictionary");
+    Method getter = class_getClassMethod(colors, map);
+    if (!getter || strcmp(method_getTypeEncoding(getter), "@16@0:8")) return;
+    NSDictionary *ids = ((id (*)(id, SEL))objc_msgSend)(colors, map);
+    if (![ids isKindOfClass:NSDictionary.class] || ![ids[@"button.primary"] isEqual:@10043] ||
+        ![ids[@"icon.accent"] isEqual:@10096] || ![ids[@"icon.selected"] isEqual:@10106]) return;
+
+    gAppThemeClass = objc_getClass("MDSTheme");
+    gThreadThemeClass = objc_getClass("MSGThreadTheme");
+    gLSThreadThemeClass = objc_getClass("LSThreadTheme");
+    Ivar flag = class_getInstanceVariable(gLSThreadThemeClass, "_defaultChromeAccentEligible");
+    Method source = class_getInstanceMethod(gThreadThemeClass, sel_registerName("threadTheme"));
+    Method custom = class_getInstanceMethod(gLSThreadThemeClass, sel_registerName("hasCustomizedBackground"));
+    if (flag && !strcmp(ivar_getTypeEncoding(flag), "B") &&
+        source && !strcmp(method_getTypeEncoding(source), "@16@0:8") &&
+        custom && !strcmp(method_getTypeEncoding(custom), "B16@0:8"))
+        gDefaultChromeOffset = ivar_getOffset(flag);
+
+    SRLInstallCheckedMethod(gAppThemeClass, "colorForMDSColor:forTraitCollection:", "@32@0:8q16@24",
+                            (IMP)SRLMessengerColor, (void **)&gOriginalMDSColor);
+    if (!gOriginalMDSColor) return;
+    SRLInstallCheckedMethod(gAppThemeClass, "cacheKeyForView:", "@24@0:8@16",
+                            (IMP)SRLMessengerViewKey, (void **)&gOriginalMDSViewKey);
+    SRLInstallCheckedMethod(gAppThemeClass, "cacheKey", "@16@0:8",
+                            (IMP)SRLMessengerKey, (void **)&gOriginalMDSKey);
+    NSInteger row = SRLSelectedAccent();
+    atomic_store(&gMessengerAccentRow, row);
+    if (row >= 0) SRLRefreshMessengerAccent(window);
 }
 
 static void SRLApplyAccent(UIWindow *window) {
     if (!window) return;
-    if (![NSBundle.mainBundle.executablePath.lastPathComponent isEqualToString:@"Facebook"]) return;
     NSInteger row = SRLSelectedAccent();
+    if (!SRLIsFacebookApp()) {
+        if (!gOriginalMDSColor) return;
+        atomic_store(&gMessengerAccentRow, row);
+        // A legacy application window can be active without a UIWindowScene.
+        SRLRefreshMessengerAccent(window);
+        for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+            if (![scene isKindOfClass:UIWindowScene.class]) continue;
+            UIWindow *other = ((UIWindowScene *)scene).keyWindow;
+            if (other && other != window) SRLRefreshMessengerAccent(other);
+        }
+        return;
+    }
     UIColor *original = objc_getAssociatedObject(window, &SRLOriginalTintKey);
     if (row >= 0) {
         if (!original) objc_setAssociatedObject(window, &SRLOriginalTintKey,
@@ -1599,11 +1725,20 @@ static BOOL SRLHasThemeTitle(UIView *view) {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.title = @"Chủ đề của ứng dụng";
-    [self updateSelectionTint];
+    self.title = SRLIsFacebookApp() ? @"Chủ đề của ứng dụng" : @"Màu nhấn cục bộ";
     self.tableView.rowHeight = MAX(46, [UIFont preferredFontForTextStyle:UIFontTextStyleBody].lineHeight + 20);
     self.navigationItem.rightBarButtonItem = [[[UIBarButtonItem alloc]
         initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(closePicker)] autorelease];
+    if (!SRLIsFacebookApp() && !gOriginalMDSColor) {
+        UILabel *message = [[[UILabel alloc] init] autorelease];
+        message.text = @"Bản Messenger này chưa hỗ trợ màu nhấn cục bộ.";
+        message.textAlignment = NSTextAlignmentCenter;
+        message.textColor = UIColor.secondaryLabelColor;
+        message.numberOfLines = 0;
+        self.tableView.backgroundView = message;
+        return;
+    }
+    [self updateSelectionTint];
     [self.tableView registerClass:[UITableViewCell class] forCellReuseIdentifier:@"accent"];
 }
 
@@ -1620,7 +1755,13 @@ static BOOL SRLHasThemeTitle(UIView *view) {
     [self dismissViewControllerAnimated:YES completion:nil];
 }
 
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    if (!gOriginalMDSColor) return nil;
+    return @"Màu chỉ áp dụng trên thiết bị này. Cuộc trò chuyện có chủ đề riêng sẽ giữ màu của chủ đề đó.";
+}
+
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    if (!SRLIsFacebookApp() && !gOriginalMDSColor) return 0;
     return SRLAccentCount + 1;
 }
 
@@ -1649,11 +1790,9 @@ static BOOL SRLHasThemeTitle(UIView *view) {
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)path {
-    [[NSUserDefaults standardUserDefaults] setInteger:path.row forKey:SRLAccentKey];
+    [[NSUserDefaults standardUserDefaults] setInteger:path.row forKey:SRLAccentKey()];
+    SRLApplyAccent(self.view.window);
     [self updateSelectionTint];
-    if ([NSBundle.mainBundle.executablePath.lastPathComponent isEqualToString:@"Facebook"]) {
-        SRLApplyAccent(self.view.window);
-    }
     [tableView reloadData];
 }
 @end
@@ -1828,14 +1967,14 @@ static void SRLInstallLocalPinFallback(void) {
     Method b = class_getInstanceMethod(meta, sel_registerName(limit));
     if (!a || !b || strcmp(method_getTypeEncoding(a), "v72@0:8@16@24@32q40q48d56@?64") ||
         strcmp(method_getTypeEncoding(b), "v32@0:8@16@?24")) return;
-    SRLInstallPinMethod(meta, "pinnedMuseRowCountForMailbox:", "i24@0:8@16",
+    SRLInstallCheckedMethod(meta, "pinnedMuseRowCountForMailbox:", "i24@0:8@16",
         (IMP)SRLReadPinnedCount, (void **)&SRLNativePinnedCount);
-    SRLInstallPinMethod(objc_getClass("MSGInboxViewController"), "viewDidLayoutSubviews",
+    SRLInstallCheckedMethod(objc_getClass("MSGInboxViewController"), "viewDidLayoutSubviews",
         "v16@0:8", (IMP)SRLLayoutInbox, (void **)&SRLInboxLayout);
-    SRLInstallPinMethod(meta,
+    SRLInstallCheckedMethod(meta,
         "favoriteThreadWithMailbox:threadKeyOfThreadsTable:mailboxType:threadType:navigationCoordinator:shouldFailSilently:actionCompletion:",
         "v64@0:8@16q24q32i40@44B52@?56", (IMP)SRLPinByKey, (void **)&SRLNativePinKey);
-    SRLInstallPinMethod(object_getClass(objc_getClass("MSGThreadListActionUnfavoriteActionHandler")),
+    SRLInstallCheckedMethod(object_getClass(objc_getClass("MSGThreadListActionUnfavoriteActionHandler")),
         row, "v72@0:8@16@24@32q40q48d56@?64", (IMP)SRLUnpinInboxRow, (void **)&SRLNativeUnpinRow);
     if (!SRLNativePinRow && SRLNativeUnpinRow) {
         const char *adapters[] = {"MSGInboxRowAdapter", "MSGMuseInboxRowAdapter",
@@ -1938,59 +2077,6 @@ static UIView *SRLStickerGrid(UIView *view) {
 @property(nonatomic, retain) NSMutableArray *pins;
 @end
 
-// Resolve the frontmost screen in the window that opened the pins sheet.
-// An accepted URL may be a no-op when App Theme is unavailable.
-static UIViewController *SRLThemeFrontController(UIWindow *window) {
-    UIViewController *screen = window.rootViewController;
-    while (screen) {
-        UIViewController *next = screen.presentedViewController;
-        if (!next && [screen isKindOfClass:UINavigationController.class])
-            next = ((UINavigationController *)screen).visibleViewController;
-        if (!next && [screen isKindOfClass:UITabBarController.class])
-            next = ((UITabBarController *)screen).selectedViewController;
-        if (!next && screen.childViewControllers.count == 1) {
-            UIViewController *child = screen.childViewControllers.firstObject;
-            if (child.viewIfLoaded.window == window) next = child;
-        }
-        if (!next || next == screen) break;
-        screen = next;
-    }
-    return screen;
-}
-
-static void SRLOpenMessengerAppTheme(UIWindow *window) {
-    UIApplication *app = UIApplication.sharedApplication;
-    UIViewController *before = SRLThemeFrontController(window);
-    if (!before || !window.isKeyWindow || app.applicationState != UIApplicationStateActive) return;
-    NSURL *url = [NSURL URLWithString:@"fb-messenger://account_theme_picker?entrypoint=msgr_theme_picker"];
-    id<UIApplicationDelegate> delegate = app.delegate;
-    // Route through this copy of Messenger. A system-wide scheme lookup can
-    // resolve to another installed copy, with a different active account.
-    BOOL accepted = [delegate respondsToSelector:@selector(application:openURL:options:)] &&
-        [delegate application:app openURL:url options:@{}];
-    // Stop watching as soon as navigation starts. A quick return from the
-    // picker must not cause a delayed error on the original screen.
-    __block NSUInteger remaining = accepted ? 12 : 1;
-    [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *timer) {
-        if (app.applicationState != UIApplicationStateActive || !window.isKeyWindow ||
-            SRLThemeFrontController(window) != before || before.viewIfLoaded.window != window ||
-            before.presentedViewController || before.isBeingDismissed || before.transitionCoordinator ||
-            [before isKindOfClass:UIAlertController.class]) {
-            [timer invalidate];
-            return;
-        }
-        if (--remaining) return;
-        [timer invalidate];
-        // Only offer directions if the original screen is still in front.
-        // Leave the native picker and any account-specific messages alone.
-        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Chưa mở được chủ đề Messenger"
-            message:@"Mở Cài đặt Messenger và tìm Chủ đề của ứng dụng trong phần Giao diện, nếu có."
-            preferredStyle:UIAlertControllerStyleAlert];
-        [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-        [before presentViewController:alert animated:YES completion:nil];
-    }];
-}
-
 @implementation SRLLocalPins
 + (void)openInboxPins:(UIButton *)button {
     UIViewController *host = button.window.rootViewController;
@@ -2059,7 +2145,7 @@ static void SRLOpenMessengerAppTheme(UIWindow *window) {
     UIBarButtonItem *palette = [[[UIBarButtonItem alloc]
         initWithImage:[UIImage systemImageNamed:@"paintpalette"] style:UIBarButtonItemStylePlain
         target:self action:@selector(showMessengerColors)] autorelease];
-    palette.accessibilityLabel = @"Đổi màu Messenger";
+    palette.accessibilityLabel = @"Màu nhấn cục bộ";
     self.navigationItem.rightBarButtonItems = @[done, palette];
     if (self.threadKey && ![[self.pins valueForKey:@"id"] containsObject:self.threadKey])
         self.navigationItem.leftBarButtonItem = [[[UIBarButtonItem alloc]
@@ -2078,10 +2164,10 @@ static void SRLOpenMessengerAppTheme(UIWindow *window) {
 - (void)showMessengerColors {
     UIWindow *window = self.viewIfLoaded.window;
     UINavigationController *sheet = self.navigationController;
-    if (!window || !sheet.presentingViewController || sheet.isBeingDismissed) return;
-    [sheet dismissViewControllerAnimated:YES completion:^{
-        SRLOpenMessengerAppTheme(window);
-    }];
+    if (!window || sheet.topViewController != self || sheet.isBeingDismissed) return;
+    SRLInstallMessengerAccent(window);
+    SRLAccentPicker *picker = [[[SRLAccentPicker alloc] initWithStyle:UITableViewStyleInsetGrouped] autorelease];
+    [sheet pushViewController:picker animated:YES];
 }
 
 - (void)chooseStickerGroup {
@@ -2290,11 +2376,12 @@ static void SRLUpdateInboxButton(UIViewController *host) {
 }
 
 static void SRLAttachLocalPicker(UIWindow *window) {
-    if ([NSBundle.mainBundle.executablePath.lastPathComponent isEqualToString:@"Facebook"]) {
+    if (SRLIsFacebookApp()) {
         SRLAttachAccentPicker(window);
         return;
     }
     if (!window || window.windowLevel != UIWindowLevelNormal || !window.rootViewController) return;
+    SRLInstallMessengerAccent(window);
     if (objc_getAssociatedObject(window, &SRLPinGestureKey)) return;
     UILongPressGestureRecognizer *press = [[UILongPressGestureRecognizer alloc]
         initWithTarget:SRLLocalPins.class action:@selector(show:)];
