@@ -22,8 +22,10 @@ CFLAGS := -arch $(ARCH) \
           -O2 -Wall -Wextra -Wno-cast-function-type \
           -fvisibility=hidden
 
-LDFLAGS := -emit-library \
-           -Xlinker -install_name -Xlinker "$(INSTALL_NAME)" \
+LDFLAGS := -dynamiclib \
+           -install_name "$(INSTALL_NAME)" \
+           -L"$(dir $(SWIFTC))../lib/swift/iphoneos" \
+           -L"$(SDK_PATH)/usr/lib/swift" \
            -framework CoreFoundation \
            -framework CoreGraphics \
            -framework Foundation \
@@ -61,11 +63,18 @@ $(OUT_DIR)/Tweak.o: Tweak.m W00TAccent.h Makefile
 	@mkdir -p $(OUT_DIR)
 	$(CLANG) $(CFLAGS) -fblocks -c $< -o $@
 
-$(OUT_DYLIB): $(OUT_DIR)/Tweak.o W00TLiquidTabs.swift Makefile
+$(OUT_DIR)/W00TLiquidTabs.o: W00TLiquidTabs.swift Makefile
 	@test -n "$(SWIFTC)" || (echo "W00TW34K requires Xcode 26 or newer for SwiftUI Liquid Glass." && exit 1)
+	@mkdir -p $(OUT_DIR)
 	$(SWIFTC) -target $(ARCH)-apple-ios$(MIN_IOS) -sdk "$(SDK_PATH)" \
 		-parse-as-library -module-name W00TW34K -swift-version 5 -O \
-		$(LDFLAGS) W00TLiquidTabs.swift $(OUT_DIR)/Tweak.o -o $@
+		-emit-object $< -o $@
+
+# Let the iPhoneOS linker driver record the SDK from the sysroot separately
+# from the deployment target in LC_BUILD_VERSION.
+$(OUT_DYLIB): $(OUT_DIR)/Tweak.o $(OUT_DIR)/W00TLiquidTabs.o
+	$(CLANG) -arch $(ARCH) -isysroot "$(SDK_PATH)" -miphoneos-version-min=$(MIN_IOS) \
+		$(LDFLAGS) $^ -o $@
 	@if command -v codesign >/dev/null 2>&1; then \
 		codesign -f -s - $@; \
 	elif command -v ldid >/dev/null 2>&1; then \
