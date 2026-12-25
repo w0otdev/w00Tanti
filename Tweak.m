@@ -1846,10 +1846,12 @@ static void SRLInstallDisappearingMessageHooks(void) {
         "_SectionsModel", "@16@0:8", (IMP)SRLExpirationSections, (void **)&gExpirationSections);
 }
 
+static void SRLInstallLiquidTabs(void);
 static void SRLInstallLocalPinFallback(void);
 static void SRLInstallHooksIfReady(void) {
     os_unfair_lock_lock(&gInstallLock);
     SRLInstallDarkTrayHooks();
+    SRLInstallLiquidTabs();
     SRLInstallDisappearingMessageHooks();
     SRLInstallLocalPinFallback();
     if (!gComposerLayout) {
@@ -1992,6 +1994,61 @@ static id SRLMessengerViewKey(id theme, SEL cmd, UIView *view) {
 
 static id SRLMessengerKey(id theme, SEL cmd) {
     return SRLAccentCacheKey(theme, gOriginalMDSKey(theme, cmd));
+}
+
+// The iOS 26 SwiftUI strip sits in Messenger's existing floating bar so it
+// follows navigation transitions, safe areas and the trailing accessory.
+@interface W00TLiquidTabs : NSObject
++ (void)syncBar:(UIView *)bar indicator:(UIView *)indicator accent:(UIColor *)accent;
+@end
+
+static VoidNoArgIMP gModernTabLayout;
+static void (*gModernTabSelected)(UIControl *, SEL, BOOL);
+static Class gModernTabClass;
+static Ivar gTabIndicator;
+
+static void SRLModernTabLayout(UIView *bar, SEL cmd) {
+    gModernTabLayout(bar, cmd);
+    // The Swift optional is a strong UIView reference. Match it to a live
+    // child before passing it to Swift, even while MDS rebuilds the buttons.
+    ptrdiff_t offset = ivar_getOffset(gTabIndicator);
+    if (offset < 0 || (size_t)offset + sizeof(id) > class_getInstanceSize(gModernTabClass)) return;
+    const void *pointer = NULL;
+    memcpy(&pointer, (const uint8_t *)bar + offset, sizeof(pointer));
+    UIView *indicator = nil;
+    for (UIView *child in bar.subviews) {
+        if ((const void *)child == pointer) {
+            indicator = child;
+            break;
+        }
+    }
+    NSInteger row = atomic_load(&gMessengerAccentRow);
+    [W00TLiquidTabs syncBar:bar indicator:indicator accent:row >= 0 ? SRLAccentColor(row) : nil];
+}
+
+static void SRLModernTabSelected(UIControl *button, SEL cmd, BOOL selected) {
+    BOOL changed = button.isSelected != selected;
+    gModernTabSelected(button, cmd, selected);
+    // Programmatic tab changes go through the same button setter as taps.
+    if (changed && [button.superview isKindOfClass:gModernTabClass]) [button.superview setNeedsLayout];
+}
+
+static void SRLInstallLiquidTabs(void) {
+    if (gModernTabLayout && gModernTabSelected) return;
+    if (@available(iOS 26.0, *)) {
+        if (!objc_getClass("LSAppDelegate")) return;
+        Class bar = objc_getClass("_TtC15MDSModernTabBar15MDSModernTabBar");
+        Class button = objc_getClass("_TtC15MDSModernTabBar21MDSModernTabBarButton");
+        if (!bar || !button) return;
+        Ivar indicator = class_getInstanceVariable(bar, "selectionIndicatorView");
+        if (!indicator) return;
+        gModernTabClass = bar;
+        gTabIndicator = indicator;
+        SRLInstallCheckedMethod(bar, "layoutSubviews", "v16@0:8",
+                                (IMP)SRLModernTabLayout, (void **)&gModernTabLayout);
+        SRLInstallCheckedMethod(button, "setSelected:", "v20@0:8B16",
+                                (IMP)SRLModernTabSelected, (void **)&gModernTabSelected);
+    }
 }
 
 static void SRLRefreshMessengerAccent(UIWindow *window) {
