@@ -34,6 +34,24 @@ private struct TabGeometry: Equatable {
     func nearest(to x: CGFloat) -> Int {
         min(count - 1, max(0, Int((x - 10) / pitch)))
     }
+
+    // Preserve the grab offset, easing it out over one tab. Never quantize
+    // the lens to the nearest tab while a finger is down.
+    func dragCenter(_ value: DragGesture.Value) -> CGFloat {
+        let start = value.startLocation.x
+        let offset = center(nearest(to: start)) - start
+        let remaining = max(0, 1 - abs(value.translation.width) / pitch)
+        let x = value.location.x + offset * remaining
+        let stop = min(center(count - 1), max(center(0), x))
+        let overshoot = x - stop
+        return stop + overshoot / (3 + abs(overshoot) / 4)
+    }
+
+    func magnification(at index: Int, under x: CGFloat?) -> CGFloat {
+        guard let x else { return 0 }
+        let proximity = max(0, 1 - abs(center(index) - x) / pitch)
+        return proximity * proximity * (3 - 2 * proximity)
+    }
 }
 
 @available(iOS 26.0, *)
@@ -48,9 +66,15 @@ private final class TabStrip: ObservableObject {
 
     let buttons: [UIControl]
     @Published private(set) var layout: Layout
+    private struct IconPlacement {
+        let translation: CGPoint
+        let correction: CGPoint
+    }
+
+    private var placements: [IconPlacement] = []
     private let originalTransforms: [CATransform3D]
     private let clippedButtons: [UIControl]
-    private var raised: Int?
+    private var lensX: CGFloat?
     private var attached = true
 
     init(buttons: [UIControl], layout: Layout) {
@@ -62,9 +86,21 @@ private final class TabStrip: ObservableObject {
     }
 
     func sync(_ next: Layout) {
-        let switching = next.selection != layout.selection && next.geometry == layout.geometry
         if next != layout { layout = next }
-        positionIcons(animated: switching)
+        // Measure UIKit only on layout. A drag can deliver 120 samples a second.
+        placements = buttons.enumerated().map { index, button in
+            let target = button.convert(next.geometry.iconPosition(index), from: button.superview)
+            let middle = CGPoint(x: button.bounds.midX, y: button.bounds.midY)
+            let icon = button.subviews.compactMap { $0 as? UIImageView }
+                .filter { !$0.isHidden && $0.bounds.height >= 16 && $0.bounds.height <= 36 }
+                .min { abs($0.center.x - middle.x) < abs($1.center.x - middle.x) }
+            let source = icon?.center ?? middle
+            return IconPlacement(
+                translation: CGPoint(x: target.x - middle.x, y: target.y - middle.y),
+                correction: CGPoint(x: middle.x - source.x, y: middle.y - source.y)
+            )
+        }
+        positionIcons(animated: false)
     }
 
     func commit(_ index: Int) {
@@ -75,39 +111,35 @@ private final class TabStrip: ObservableObject {
         button.sendActions(for: .touchUpInside)
         if attached, let selected = buttons.firstIndex(where: \.isSelected), selected != layout.selection {
             layout.selection = selected
-            positionIcons(animated: true)
         }
         bar.setNeedsLayout()
     }
 
-    func preview(_ index: Int?) {
-        guard attached, raised != index else { return }
-        raised = index
-        positionIcons(animated: true)
+    func preview(_ x: CGFloat?) {
+        guard attached, lensX != x else { return }
+        let changingHeight = lensX == nil || x == nil
+        lensX = x
+        positionIcons(animated: changingHeight)
     }
 
-    // Keep the native frame and badge hierarchy intact. Measure the icon alone,
-    // since including the unread badge in the center would shift the glyph.
+    // Scale around the glyph, letting the native badge move with it.
     private func positionIcons(animated: Bool) {
-        for (index, button) in buttons.enumerated() {
-            guard let bar = button.superview else { continue }
-            let target = button.convert(layout.geometry.iconPosition(index), from: bar)
-            let middle = CGPoint(x: button.bounds.midX, y: button.bounds.midY)
-            let icon = button.subviews.compactMap { $0 as? UIImageView }
-                .filter { !$0.isHidden && $0.bounds.height >= 16 && $0.bounds.height <= 36 }
-                .min { abs($0.center.x - middle.x) < abs($1.center.x - middle.x) }
-            let source = icon?.center ?? middle
-            let scale: CGFloat = raised == index ? 1.14 : (layout.selection == index ? 1.06 : 0.95)
-            var transform = CATransform3DMakeTranslation(target.x - middle.x, target.y - middle.y, 0)
-            transform = CATransform3DScale(transform, scale, scale, 1)
-            transform = CATransform3DTranslate(transform, middle.x - source.x, middle.y - source.y, 0)
-            apply(transform, to: button.layer, animated: animated && !UIAccessibility.isReduceMotionEnabled)
+        let animate = animated && !UIAccessibility.isReduceMotionEnabled
+        for (index, placement) in placements.enumerated() {
+            let zoom = layout.geometry.magnification(at: index, under: lensX)
+            let scale: CGFloat = 0.96 + 0.18 * zoom
+            let x = placement.translation.x + placement.correction.x * scale
+            let y = placement.translation.y + placement.correction.y * scale
+            let translated = CATransform3DMakeTranslation(x, y, 0)
+            let transform = CATransform3DScale(translated, scale, scale, 1)
+            apply(transform, to: buttons[index].layer, animated: animate)
         }
     }
 
     private func apply(_ transform: CATransform3D, to layer: CALayer, animated: Bool) {
         guard !CATransform3DEqualToTransform(layer.sublayerTransform, transform) else { return }
-        let start = layer.presentation()?.sublayerTransform ?? layer.sublayerTransform
+        let visible = animated ? layer.presentation() : nil
+        let start = visible?.sublayerTransform ?? layer.sublayerTransform
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         layer.sublayerTransform = transform
@@ -139,95 +171,112 @@ private final class TabStrip: ObservableObject {
 private struct LiquidTabStrip: View {
     @ObservedObject var tabs: TabStrip
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var scheme
     @GestureState private var touch: DragGesture.Value?
+    @State private var lifted = false
 
-    private func target(at point: CGPoint, in geometry: TabGeometry) -> Int? {
+    private func destination(_ value: DragGesture.Value, in geometry: TabGeometry) -> Int? {
         let region = CGRect(origin: .zero, size: geometry.frame.size).insetBy(dx: -20, dy: -28)
-        guard region.contains(point) else { return nil }
-        let index = geometry.nearest(to: point.x)
+        guard region.contains(value.location) else { return nil }
+        let x = geometry.dragCenter(value)
+        let index = geometry.nearest(to: x)
         return tabs.buttons[index].isEnabled ? index : nil
     }
 
     private func gesture(in geometry: TabGeometry) -> some Gesture {
         DragGesture(minimumDistance: 0, coordinateSpace: .local)
-            .updating($touch) { value, state, _ in state = value }
+            .updating($touch) { value, state, transaction in
+                transaction.isContinuous = true
+                state = value
+            }
+            .onChanged { value in
+                if !lifted && abs(value.translation.width) >= 4 { lifted = true }
+            }
             .onEnded { value in
-                if let index = target(at: value.location, in: geometry) {
-                    tabs.commit(index)
-                }
+                defer { lifted = false }
+                guard let index = destination(value, in: geometry) else { return }
+                // A deliberate re-tap may scroll to the top. Dragging back
+                // to the original tab should simply put the lens down.
+                if lifted && index == tabs.layout.selection { return }
+                tabs.commit(index)
             }
     }
 
-    private func lensFrame(in geometry: TabGeometry, focus: Int?) -> CGRect {
-        let center = geometry.center(focus ?? tabs.layout.selection)
-        var x = center
-        var y = geometry.frame.height / 2
-        var width = geometry.pitch + 28
-        var height = geometry.frame.height + 8
-        if let touch, focus != nil, !reduceMotion {
-            let speed = min(abs(touch.velocity.width) / 1600, 1)
-            let follow = min(abs(touch.translation.width) / 12, 1)
-            x += (touch.location.x - center) * follow
-            y += min(2, max(-2, touch.translation.height * 0.10))
-            width += 4 + speed * 10
-            height += 4 - speed * 3
-        }
-        x = min(geometry.center(geometry.count - 1), max(geometry.center(0), x))
-        return CGRect(x: x - width / 2, y: y - height / 2, width: width, height: height)
-    }
+    private func lens(in geometry: TabGeometry, drag: DragGesture.Value?) -> some View {
+        let raised = drag != nil && !reduceMotion
+        let speed = raised ? min(abs(drag?.velocity.width ?? 0) / 1800, 1) : 0
+        let width = geometry.pitch + (raised ? 30 + 8 * speed : 12)
+        let height = geometry.frame.height + (raised ? 8 - 3 * speed : -8)
+        let x = drag.map(geometry.dragCenter) ?? geometry.center(tabs.layout.selection)
+        let travel = (drag?.translation.height ?? 0) * 0.1
+        let y = geometry.frame.height / 2 + (raised ? min(3, max(-3, travel)) : 0)
+        let restingOpacity = scheme == .dark ? 0.46 : 0.10
 
-    private func lens(_ frame: CGRect, pressed: Bool) -> some View {
-        Capsule()
-            .fill(.clear)
-            .frame(width: frame.width, height: frame.height)
-            .glassEffect(.clear.interactive(), in: Capsule())
-            .overlay {
-                Capsule().strokeBorder(
-                    LinearGradient(colors: [.white.opacity(0.24), .black.opacity(0.32),
-                                            .black.opacity(0.30), .white.opacity(0.20)],
-                                   startPoint: .top, endPoint: .bottom), lineWidth: 0.7)
-            }
-            .shadow(color: .black.opacity(pressed ? 0.22 : 0.14), radius: pressed ? 5 : 2, y: 1)
-            .position(x: frame.midX, y: frame.midY)
+        // Only the lifted state has a glass rim. Keep one capsule so the
+        // inset selection grows from, and settles back into, the same shape.
+        return Capsule()
+            .fill(Color.black.opacity(raised ? 0 : restingOpacity))
+            .frame(width: width, height: height)
+            .glassEffect(raised ? .clear.interactive() : .identity, in: Capsule())
+            .shadow(color: .black.opacity(raised ? 0.22 : 0), radius: 4, y: 1)
+            .animation(reduceMotion ? nil : .interactiveSpring(response: raised ? 0.16 : 0.32,
+                                                               dampingFraction: 0.88), value: speed)
+            .position(x: x, y: y)
+            .allowsHitTesting(false)
     }
 
     var body: some View {
         let layout = tabs.layout
         let geometry = layout.geometry
-        let focus = touch.flatMap { target(at: $0.location, in: geometry) }
-        let pressed = focus != nil && !reduceMotion
-        let frame = lensFrame(in: geometry, focus: focus)
-        let spring = Animation.interactiveSpring(response: pressed ? 0.15 : 0.33,
-                                                 dampingFraction: pressed ? 0.88 : 0.8)
+        let focus = touch.flatMap { destination($0, in: geometry) }
+        let drag = lifted && focus != nil ? touch : nil
+        let raised = drag != nil
+        let center = reduceMotion ? nil : drag.map(geometry.dragCenter)
+        let spring = Animation.interactiveSpring(response: raised ? 0.21 : 0.32,
+                                                 dampingFraction: raised ? 0.83 : 0.86)
         ZStack {
             Capsule()
                 .fill(.clear)
-                .glassEffect(.regular.interactive(), in: Capsule())
-            lens(frame, pressed: pressed)
-                .animation(reduceMotion ? nil : spring, value: frame)
+                .glassEffect(.regular, in: Capsule())
+            lens(in: geometry, drag: drag)
             ForEach(layout.titles.indices, id: \.self) { index in
-                let selected = layout.selection == index
-                let enlarged = (focus ?? layout.selection) == index
+                let zoom = geometry.magnification(at: index, under: center)
                 Text(verbatim: layout.titles[index])
                     .font(.system(size: 10.5, weight: .semibold))
-                    .foregroundStyle(selected ? layout.tint : Color.primary)
+                    .foregroundStyle(layout.selection == index ? layout.tint : Color.primary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
                     .frame(width: geometry.pitch - 8)
-                    .scaleEffect(enlarged ? 1.1 : 1)
+                    .scaleEffect(1 + 0.12 * zoom)
                     .position(x: geometry.center(index), y: geometry.frame.height / 2 + 15)
-                    .animation(reduceMotion ? nil : spring, value: enlarged)
                     .allowsHitTesting(false)
             }
         }
+        // Spring only on pickup, release and navigation. During a drag the
+        // lens and magnification follow the touch sample directly.
+        .animation(reduceMotion ? nil : spring, value: raised)
+        .animation(reduceMotion || raised ? nil : spring, value: layout.selection)
         .frame(width: geometry.frame.width, height: geometry.frame.height)
         .contentShape(Capsule())
         .gesture(gesture(in: geometry))
-        .onChange(of: focus) { _, newIndex in
-            tabs.preview(reduceMotion ? nil : newIndex)
+        .task(id: touch?.startLocation) {
+            // A stationary finger produces no new drag events. SwiftUI
+            // cancels this delay when the contact ends or is interrupted.
+            guard touch != nil else {
+                lifted = false
+                return
+            }
+            do {
+                try await Task.sleep(for: .milliseconds(110))
+                if !Task.isCancelled { lifted = true }
+            } catch { return }
         }
-        .sensoryFeedback(.selection, trigger: focus) { _, newIndex in newIndex != nil }
-        .onDisappear { tabs.preview(nil) }
+        .onChange(of: center) { _, x in tabs.preview(x) }
+        .sensoryFeedback(.selection, trigger: raised ? focus : nil) { _, index in index != nil }
+        .onDisappear {
+            lifted = false
+            tabs.preview(nil)
+        }
         .padding(TabGeometry.overflow)
         .ignoresSafeArea()
     }
