@@ -1,46 +1,18 @@
-name: Build W00TW34K, w00tanti & W00TLayout dylibs
-
-on:
-  workflow_dispatch:
-  push:
-    paths:
-      - 'Tweak.m'
-      - 'w00tanti.m'
-      - 'W00TLayout.m'
-      - 'Makefile'
-      - 'Makefile.layout'
-      - '.github/workflows/build.yml'
-
+name: Build W00TW34K
+on: push
+permissions:
+  contents: read
 jobs:
-  build-ios-arm64:
+  ios:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Build W00TW34K.dylib, w00tanti.dylib & W00TLayout.dylib (arm64, iOS 15.1+)
-        run: |
-          make
-          for d in build/W00TW34K.dylib build/w00tanti.dylib build/W00TLayout.dylib; do
-            echo "=== $d ==="
-            file "$d"
-            otool -L "$d"
-            codesign -dv --verbose=2 "$d"
-          done
-
-      - name: Upload W00TW34K artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/checkout@v6
+      - run: |
+          make build/W00TW34K.dylib
+          file build/W00TW34K.dylib
+          codesign --verify --strict --verbose build/W00TW34K.dylib
+          shasum -a 256 build/W00TW34K.dylib
+      - uses: actions/upload-artifact@v4
         with:
           name: W00TW34K-arm64
           path: build/W00TW34K.dylib
-
-      - name: Upload w00tanti artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: w00tanti-arm64
-          path: build/w00tanti.dylib
-
-      - name: Upload W00TLayout artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: W00TLayout-arm64
-          path: build/W00TLayout.dylib
