@@ -2,7 +2,7 @@
 TARGET := build/W00TLayout.dylib
 SDK := $(shell xcrun --sdk iphoneos --show-sdk-path)
 
-$(TARGET): W00TLayout.m Makefile.layout
+$(TARGET): W00TLayout.m W00TAccent.h Makefile.layout
 	@mkdir -p build
 	xcrun --sdk iphoneos clang -arch arm64 -isysroot "$(SDK)" -miphoneos-version-min=15.1 \
 		-fobjc-arc -fblocks -O2 -Wall -Wextra -Wno-cast-function-type -fvisibility=hidden -dynamiclib \

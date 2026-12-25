@@ -460,8 +460,21 @@ const layoutFacebook591Methods = [
   ['-', 'FBTabBarAndContentView', 'setIsTabBarFloating:animated:', 'v24@0:8B16B20'],
   ['-', 'FBTabBarAndContentView', 'isTabBarFloating', 'B16@0:8'],
   ['-', 'FBTabBarAndContentView', 'tabBarContainerView', '@16@0:8'],
+  ['-', 'FBTabBarFloatableContainerView', 'isFloating', 'B16@0:8'],
+  ['-', 'FBTabBarFloatableContainerView', 'setIsFloating:animated:', 'v24@0:8B16B20'],
+  ['-', 'FBTabBar', 'isFloating', 'B16@0:8'],
+  ['-', 'FBTabBar', 'setIsFloating:', 'v20@0:8B16'],
+  ['-', 'FBTabBar', '_selectedColor', '@16@0:8'],
+  ['-', 'FBFloatingTabBar', 'isFloating', 'B16@0:8'],
+  ['-', 'FBFloatingTabBar', 'setIsFloating:', 'v20@0:8B16'],
+  ['-', 'FBFloatingTabBar', 'useAccentSelectionColor', 'B16@0:8'],
+  ['-', 'FBFloatingTabBar', 'setUseAccentSelectionColor:', 'v20@0:8B16'],
+  ['-', '_TtC22FBFloatingTabBarConfig22FBFloatingTabBarConfig', 'enableSearchTab', 'B16@0:8'],
+  ['-', '_TtC22FBFloatingTabBarConfig22FBFloatingTabBarConfig', 'containerStyleRawValue', 'q16@0:8'],
   ['-', 'CKBloksView', 'layoutSubviews', 'v16@0:8'],
+  ['-', 'CKBloksView', 'didMoveToWindow', 'v16@0:8'],
   ['-', 'FBProfileViewController', 'viewDidLayoutSubviews', 'v16@0:8'],
+  ['-', 'FBProfileViewController', 'viewDidAppear:', 'v20@0:8B16'],
   ['-', 'FBComponentCollectionViewFlowLayoutDelegate', 'collectionView:layout:sizeForItemAtIndexPath:', '{CGSize=dd}40@0:8@16@24@32'],
   ['-', 'FBComponentCollectionViewDataSource', 'collectionView:layout:sizeForItemAtIndexPath:', '{CGSize=dd}40@0:8@16@24@32'],
   ['-', 'CKCollectionComponentDataSource', 'collectionView:layout:sizeForItemAtIndexPath:', '{CGSize=dd}40@0:8@16@24@32'],
@@ -469,8 +482,12 @@ const layoutFacebook591Methods = [
 
 const layoutFacebook591Ivars = [
   ['FBRichTextView', '_attributedString', '@"NSAttributedString"'],
+  ['FBRichTextKitView', 'attributedString', '@"NSAttributedString"'],
   ['CKBloksView', '_contentView', '@"UIView"'],
+  ['BKBloksFlexboxView', '_backgroundLayer', '@"CALayer<FBDarkModeAwareObject>"'],
+  ['FBProfileViewController', '_headerViewController', '@"UIViewController"'],
   ['FBProfileViewController', '_headerHeightConstraint', '@"NSLayoutConstraint"'],
+  ['FBTabBarAndContentView', '_tabBar', '@"UIView<FBTabBarDecorating>"'],
 ];
 
 function checkIvars(label, classMap, ivarSpecs) {
@@ -616,8 +633,8 @@ let layoutHookCount = 0;
       layoutHookCount++;
       assert.ok(verifiedSels.has('collectionView:layout:sizeForItemAtIndexPath:'), 'sizeForItemAtIndexPath: not verified');
     }
-    layoutHookCount += 2; // profileMediaComponentSize: + FBTabBarAndContentView layoutSubviews
-    assert.equal(layoutHookCount, 19, `Expected 19 hooks in W00TLayout.m, found ${layoutHookCount}`);
+    // 12 MobileConfig getters, 5 profile methods, 3 cell size callbacks and 4 tab bar methods.
+    assert.equal(layoutHookCount, 24, `Expected 24 hooks in W00TLayout.m, found ${layoutHookCount}`);
   } finally {
     if (fbpv.tmpDir) fs.rmSync(fbpv.tmpDir, { recursive: true, force: true });
   }

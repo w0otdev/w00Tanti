@@ -55,7 +55,7 @@ LAYOUT_LDFLAGS := -dynamiclib \
 
 all: $(OUT_DYLIB) $(ANTI_DYLIB) $(LAYOUT_DYLIB)
 
-$(OUT_DYLIB): Tweak.m
+$(OUT_DYLIB): Tweak.m W00TAccent.h
 	@test -n "$(SDK_PATH)" || (echo "Error: iOS SDK not found. Run on macOS with Xcode or set SDK_PATH." && exit 1)
 	@mkdir -p $(OUT_DIR)
 	$(CLANG) $(CFLAGS) $(LDFLAGS) -o $@ $<
@@ -77,7 +77,7 @@ $(ANTI_DYLIB): w00tanti.m
 	fi
 	@echo "Built $@"
 
-$(LAYOUT_DYLIB): W00TLayout.m
+$(LAYOUT_DYLIB): W00TLayout.m W00TAccent.h
 	@test -n "$(SDK_PATH)" || (echo "Error: iOS SDK not found. Run on macOS with Xcode or set SDK_PATH." && exit 1)
 	@mkdir -p $(OUT_DIR)
 	$(CLANG) $(LAYOUT_CFLAGS) $(LAYOUT_LDFLAGS) -o $@ $<

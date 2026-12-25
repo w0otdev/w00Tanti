@@ -15,6 +15,7 @@
 #import <math.h>
 #import <stdatomic.h>
 #import <stdint.h>
+#import "W00TAccent.h"
 
 #if __has_feature(objc_arc)
 #error "Compile Tweak.m with -fno-objc-arc so init... IMP forwarding and block copies preserve exact retain ownership."
@@ -1514,38 +1515,11 @@ static BOOL SRLIsFacebookApp(void) {
 }
 
 static NSString *SRLAccentKey(void) {
-    return SRLIsFacebookApp() ? @"SRLLocalAccent_v1" : @"W00TLocalMessengerAccent_v2";
-}
-
-static char SRLAccentGestureKey, SRLOriginalTintKey;
-static const struct { NSString *name; unsigned rgb; } SRLAccents[] = {
-    {@"Xanh da trời của Facebook", 0x1A78F4},
-    {@"Tím thạch anh", 0x7828AB},
-    {@"Hồng đỗ quyên", 0x873388},
-    {@"Hồng ửng đỏ", 0x6E4D56},
-    {@"Hồng hoa đăng", 0xA81156},
-    {@"Đỏ cherry", 0xB0041E},
-    {@"Nâu đỏ", 0x982B02},
-    {@"Hổ phách", 0x82471B},
-    {@"Vàng mù tạt", 0x6E5600},
-    {@"Xanh cỏ ba lá", 0x025F02},
-    {@"Ngọc bích", 0x20644D},
-    {@"Xanh lơ", 0x315C62},
-    {@"Xanh việt quất", 0x0155B7},
-    {@"Trắng", 0xFFFFFF},
-};
-static const NSInteger SRLAccentCount = sizeof(SRLAccents) / sizeof(SRLAccents[0]);
-
-static UIColor *SRLAccentColor(NSInteger row) {
-    unsigned rgb = SRLAccents[row].rgb;
-    return [UIColor colorWithRed:(rgb >> 16) / 255.0
-                          green:((rgb >> 8) & 255) / 255.0
-                           blue:(rgb & 255) / 255.0 alpha:1];
+    return SRLIsFacebookApp() ? W00TFacebookAccentKey : @"W00TLocalMessengerAccent_v2";
 }
 
 static NSInteger SRLSelectedAccent(void) {
-    NSInteger value = [[NSUserDefaults standardUserDefaults] integerForKey:SRLAccentKey()];
-    return value > 0 && value <= SRLAccentCount ? value - 1 : -1;
+    return W00TAccentRow(SRLAccentKey());
 }
 
 // LightSpeedCore 591 resolves both colorForMDSColor: and the forView: variant
@@ -1670,57 +1644,19 @@ static void SRLApplyAccent(UIWindow *window) {
         }
         return;
     }
-    UIColor *original = objc_getAssociatedObject(window, &SRLOriginalTintKey);
-    if (row >= 0) {
-        if (!original) objc_setAssociatedObject(window, &SRLOriginalTintKey,
-            window.tintColor, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        window.tintColor = SRLAccentColor(row);
-    } else if (original) {
-        window.tintColor = original;
-        objc_setAssociatedObject(window, &SRLOriginalTintKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
+    W00TApplyFacebookTint(window, row);
 }
 
 @interface SRLAccentPicker : UITableViewController <UIGestureRecognizerDelegate>
 @end
 
-static BOOL SRLIsThemeTitle(NSString *title) {
-    if (![title isKindOfClass:[NSString class]]) return NO;
-    NSString *name = [title stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].lowercaseString;
-    return [name isEqualToString:@"chủ đề của ứng dụng"] || [name isEqualToString:@"app theme"];
-}
-
-static BOOL SRLHasThemeTitle(UIView *view) {
-    if (view.hidden || view.alpha < 0.01) return NO;
-    if ([view isKindOfClass:[UILabel class]] && SRLIsThemeTitle(((UILabel *)view).text)) return YES;
-    for (UIView *child in view.subviews) {
-        if (SRLHasThemeTitle(child)) return YES;
-    }
-    return NO;
-}
-
 @implementation SRLAccentPicker
 + (BOOL)gestureRecognizer:(UIGestureRecognizer *)gesture shouldReceiveTouch:(UITouch *)touch {
-    for (UIView *view = touch.view; view; view = view.superview) {
-        if ([view isKindOfClass:[UITableViewCell class]] || [view isKindOfClass:[UICollectionViewCell class]]) {
-            return SRLIsThemeTitle(view.accessibilityLabel) || SRLHasThemeTitle(view);
-        }
-    }
-    return NO;
+    return W00TIsAppThemeTouch(touch);
 }
 
 + (void)openPicker:(UIGestureRecognizer *)gesture {
-    if (gesture.state != ([gesture isKindOfClass:[UITapGestureRecognizer class]]
-                          ? UIGestureRecognizerStateRecognized : UIGestureRecognizerStateBegan)) return;
-    UIViewController *host = [(UIWindow *)gesture.view rootViewController];
-    while (host.presentedViewController) host = host.presentedViewController;
-    if (!host.viewIfLoaded.window || host.isBeingDismissed ||
-        [host isKindOfClass:[UIAlertController class]] ||
-        ([host isKindOfClass:[UINavigationController class]] &&
-         [[(UINavigationController *)host topViewController] isKindOfClass:self])) return;
-    SRLAccentPicker *picker = [[[self alloc] initWithStyle:UITableViewStyleInsetGrouped] autorelease];
-    UINavigationController *nav = [[[UINavigationController alloc] initWithRootViewController:picker] autorelease];
-    [host presentViewController:nav animated:YES completion:nil];
+    W00TPresentAccentPicker(gesture, self);
 }
 
 - (void)viewDidLoad {
@@ -1743,10 +1679,7 @@ static BOOL SRLHasThemeTitle(UIView *view) {
 }
 
 - (void)updateSelectionTint {
-    NSInteger row = SRLSelectedAccent();
-    UIColor *color = row < 0 ? UIColor.systemBlueColor : SRLAccentColor(row);
-    if (row >= 0 && SRLAccents[row].rgb == 0xFFFFFF &&
-        self.traitCollection.userInterfaceStyle == UIUserInterfaceStyleLight) color = UIColor.labelColor;
+    UIColor *color = W00TPickerTint(SRLSelectedAccent());
     self.tableView.tintColor = color;
     self.navigationController.navigationBar.tintColor = color;
 }
@@ -1766,27 +1699,7 @@ static BOOL SRLHasThemeTitle(UIView *view) {
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)path {
-    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"accent" forIndexPath:path];
-    NSInteger row = path.row - 1;
-    UIListContentConfiguration *content = [cell defaultContentConfiguration];
-    content.text = row < 0 ? @"Mặc định" : SRLAccents[row].name;
-    BOOL white = row >= 0 && SRLAccents[row].rgb == 0xFFFFFF;
-    content.image = [UIImage systemImageNamed:row < 0 ? @"arrow.counterclockwise" : @"circle.fill"];
-    if (white) {
-        UIGraphicsBeginImageContextWithOptions(CGSizeMake(22, 22), NO, 0);
-        UIBezierPath *circle = [UIBezierPath bezierPathWithOvalInRect:CGRectMake(0.5, 0.5, 21, 21)];
-        [UIColor.whiteColor setFill];
-        [circle fill];
-        [UIColor.systemGrayColor setStroke];
-        [circle stroke];
-        content.image = [UIGraphicsGetImageFromCurrentImageContext() imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
-        UIGraphicsEndImageContext();
-    }
-    content.imageProperties.preferredSymbolConfiguration = [UIImageSymbolConfiguration configurationWithPointSize:20];
-    content.imageProperties.tintColor = row < 0 ? UIColor.secondaryLabelColor : SRLAccentColor(row);
-    cell.contentConfiguration = content;
-    cell.accessoryType = row == SRLSelectedAccent() ? UITableViewCellAccessoryCheckmark : UITableViewCellAccessoryNone;
-    return cell;
+    return W00TAccentCell(tableView, path, SRLSelectedAccent());
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)path {
@@ -1799,22 +1712,7 @@ static BOOL SRLHasThemeTitle(UIView *view) {
 
 static void SRLAttachAccentPicker(UIWindow *window) {
     if (!window || window.windowLevel != UIWindowLevelNormal || !window.rootViewController) return;
-    if (!objc_getAssociatedObject(window, &SRLAccentGestureKey)) {
-        UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc]
-            initWithTarget:[SRLAccentPicker class] action:@selector(openPicker:)];
-        tap.delegate = (id<UIGestureRecognizerDelegate>)[SRLAccentPicker class];
-        tap.cancelsTouchesInView = YES;
-        [window addGestureRecognizer:tap];
-        [tap release];
-        UILongPressGestureRecognizer *press = [[UILongPressGestureRecognizer alloc]
-            initWithTarget:[SRLAccentPicker class] action:@selector(openPicker:)];
-        press.numberOfTouchesRequired = 2;
-        press.minimumPressDuration = 0.8;
-        press.cancelsTouchesInView = NO;
-        [window addGestureRecognizer:press];
-        objc_setAssociatedObject(window, &SRLAccentGestureKey, press, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        [press release];
-    }
+    W00TAttachFacebookGestures(window, SRLAccentPicker.class);
     SRLApplyAccent(window);
 }
 
