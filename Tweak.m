@@ -789,6 +789,137 @@ static BOOL SRLContainerChildIsThreadVC(id container) {
     return SRLIsThreadVC(SRLReadObjIvar(container, gNavChildVC_Off));
 }
 
+static UIView *SRLSubviewIvar(id owner, const char *name) {
+    if (!owner) return nil;
+    Ivar iv = class_getInstanceVariable(object_getClass(owner), name);
+    if (!iv || ivar_getTypeEncoding(iv)[0] != '@') return nil;
+    id value = object_getIvar(owner, iv);
+    return [value isKindOfClass:UIView.class] ? value : nil;
+}
+
+// One live backdrop per edge. Its mask controls the blur radius from the
+// outer edge towards the conversation, independent of the wallpaper color.
+static CALayer *SRLVariableBackdrop(CAGradientLayer *gradient, CGFloat radius) {
+    Class backdropClass = NSClassFromString(@"CABackdropLayer");
+    Class filterClass = NSClassFromString(@"CAFilter");
+    SEL create = sel_registerName("filterWithType:");
+    if (!backdropClass || ![filterClass respondsToSelector:create]) return nil;
+    @try {
+        id filter = ((id (*)(id, SEL, id))objc_msgSend)(filterClass, create, @"variableBlur");
+        if (!filter) return nil;
+        // A small normalized alpha ramp scales with the backdrop. Never
+        // capture chat content or regenerate an image while scrolling.
+        gradient.frame = CGRectMake(0, 0, 4, 256);
+        UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat preferredFormat];
+        format.scale = 1;
+        format.opaque = NO;
+        UIGraphicsImageRenderer *renderer = [[[UIGraphicsImageRenderer alloc]
+            initWithSize:gradient.bounds.size format:format] autorelease];
+        UIImage *mask = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+            [gradient renderInContext:context.CGContext];
+        }];
+        if (!mask.CGImage) return nil;
+        [filter setValue:@(radius) forKey:@"inputRadius"];
+        [filter setValue:(id)mask.CGImage forKey:@"inputMaskImage"];
+        [filter setValue:@YES forKey:@"inputNormalizeEdges"];
+        CALayer *backdrop = [backdropClass layer];
+        [backdrop setValue:@[filter] forKey:@"filters"];
+        return backdrop;
+    } @catch (__unused NSException *exception) {
+        return nil;
+    }
+}
+
+@interface SRLChatEdgeBlur : UIView {
+    CALayer *_backdrop;
+}
+- (instancetype)initAtTop:(BOOL)top;
+@end
+
+@implementation SRLChatEdgeBlur
+- (instancetype)initAtTop:(BOOL)top {
+    self = [super initWithFrame:CGRectZero];
+    if (!self) return nil;
+    self.userInteractionEnabled = NO;
+    self.accessibilityElementsHidden = YES;
+    self.opaque = NO;
+    self.clipsToBounds = YES;
+    self.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+
+    CAGradientLayer *gradient = [CAGradientLayer layer];
+    gradient.startPoint = CGPointMake(0.5, top ? 0 : 1);
+    gradient.endPoint = CGPointMake(0.5, top ? 1 : 0);
+    UIColor *solid = UIColor.blackColor;
+    gradient.colors = @[(id)solid.CGColor, (id)[solid colorWithAlphaComponent:0.96].CGColor,
+                        (id)[solid colorWithAlphaComponent:0.68].CGColor,
+                        (id)[solid colorWithAlphaComponent:0.19].CGColor, (id)UIColor.clearColor.CGColor];
+    gradient.locations = @[@0, @0.28, @0.56, @0.82, @1];
+    _backdrop = SRLVariableBackdrop(gradient, top ? 18.0 : 14.0);
+    if (_backdrop) {
+        [self.layer addSublayer:_backdrop];
+    } else {
+        // UIKit fallback on systems without the variable-radius filter.
+        UIBlurEffect *effect = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterial];
+        UIVisualEffectView *blur = [[[UIVisualEffectView alloc] initWithEffect:effect] autorelease];
+        blur.frame = self.bounds;
+        blur.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [self addSubview:blur];
+        self.layer.mask = gradient;
+    }
+    return self;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    _backdrop.frame = self.bounds;
+    self.layer.mask.frame = self.bounds;
+    [CATransaction commit];
+}
+@end
+
+static char SRLChatEdgeBlurKey;
+static void SRLSetChatEdgeBlur(UIView *host, CGRect frame, BOOL top) {
+    SRLChatEdgeBlur *blur = objc_getAssociatedObject(host, &SRLChatEdgeBlurKey);
+    if (CGRectIsEmpty(frame) || CGRectIsInfinite(frame)) {
+        [blur removeFromSuperview];
+        return;
+    }
+    if (!blur) {
+        blur = [[[SRLChatEdgeBlur alloc] initAtTop:top] autorelease];
+        objc_setAssociatedObject(host, &SRLChatEdgeBlurKey, blur, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    if (!CGRectEqualToRect(blur.frame, frame)) blur.frame = frame;
+    if (top) {
+        UIView *content = SRLSubviewIvar(host, "_contentView");
+        if (content && content.superview == host) {
+            NSArray *siblings = host.subviews;
+            if (blur.superview != host || [siblings indexOfObjectIdenticalTo:blur] < [siblings indexOfObjectIdenticalTo:content])
+                [host insertSubview:blur aboveSubview:content];
+        } else if (blur.superview != host) {
+            [host addSubview:blur];
+        }
+    } else if (blur.superview != host) {
+        [host insertSubview:blur atIndex:0];
+    }
+}
+
+static void SRLUpdateHeaderBlur(UIViewController *vc, UIView *bar) {
+    UIView *thread = gThreadVCThreadViewOff >= 0 ? SRLReadObjIvar(vc, gThreadVCThreadViewOff) : vc.viewIfLoaded;
+    if (![thread isKindOfClass:UIView.class] || !thread.window || CGRectIsEmpty(thread.bounds)) return;
+    CGFloat top = CGRectGetMinY(thread.bounds);
+    CGFloat bottom = top + thread.safeAreaInsets.top;
+    if ([bar isKindOfClass:UIView.class] && bar.window == thread.window && !bar.hidden && !CGRectIsEmpty(bar.bounds)) {
+        bottom = MAX(bottom, CGRectGetMaxY([bar convertRect:bar.bounds toView:thread]));
+    } else {
+        CGFloat statusHeight = thread.window.safeAreaInsets.top;
+        bottom = MAX(bottom, top + statusHeight + 44.0);
+    }
+    CGFloat height = MIN(bottom - top + 18.0, CGRectGetHeight(thread.bounds) * 0.45);
+    SRLSetChatEdgeBlur(thread, CGRectMake(CGRectGetMinX(thread.bounds), top, CGRectGetWidth(thread.bounds), height), YES);
+}
+
 static UINavigationBarAppearance *SRLTransparentNavBarAppearance(void) {
     static UINavigationBarAppearance *appearance = nil;
     static dispatch_once_t onceToken;
@@ -816,7 +947,9 @@ static void SRLApplyFullscreenToNavChildContainer(id container) {
     if (!SRLContainerChildIsThreadVC(container)) return;
     SRLHideBackdropView((UIView *)SRLReadObjIvar(container, gNavChildBlurViewOff), NO);
     SRLHideBackdropView((UIView *)SRLReadObjIvar(container, gNavChildColorOverlayOff), YES);
-    SRLApplyShadowsToMDSNavBarView((UIView *)SRLReadObjIvar(container, gNavChildHorizontalBarOff));
+    UIView *bar = SRLReadObjIvar(container, gNavChildHorizontalBarOff);
+    SRLUpdateHeaderBlur(SRLReadObjIvar(container, gNavChildVC_Off), bar);
+    SRLApplyShadowsToMDSNavBarView(bar);
 }
 
 static UIColor *SRLFindAttachedLeafTintInView(UIView *view, UIView *skipBtn, UIColor *superTint, int depth) {
@@ -905,8 +1038,9 @@ static void SRLApplyFullscreenHeaderForThreadVC(id vc) {
     Class navChildCls = objc_getClass("MDSNavigationChildContainerViewController");
     if (navChildCls && [parent isKindOfClass:navChildCls]) {
         SRLApplyFullscreenToNavChildContainer(parent);
-    } else if (vcObj.navigationController) {
+    } else {
         UINavigationController *nc = vcObj.navigationController;
+        SRLUpdateHeaderBlur(vcObj, nc.navigationBar);
         SEL apiSel = sel_registerName("mds_navigationBarAPI");
         if ([nc respondsToSelector:apiSel]) {
             id api = ((id (*)(id, SEL))objc_msgSend)(nc, apiSel);
@@ -1418,16 +1552,6 @@ static void SRLInstallChatHooksLocked(void) {
     SRLReplaceMethod(titleViewCls, "tintColorDidChange", (IMP)hook_titleViewTintDidChange, (void **)&gOrigTitleViewTintDidChange);
 }
 
-// Messenger 591: the field decoration is separate from the editable text,
-// and the composer bar has its own blur above the keyboard backdrop.
-static UIView *SRLComposerSubview(id owner, const char *name) {
-    if (!owner) return nil;
-    Ivar iv = class_getInstanceVariable(object_getClass(owner), name);
-    if (!iv || ivar_getTypeEncoding(iv)[0] != '@') return nil;
-    id value = object_getIvar(owner, iv);
-    return [value isKindOfClass:UIView.class] ? value : nil;
-}
-
 static void SRLClearComposerFill(UIView *view) {
     if (!view) return;
     if (view.opaque) view.opaque = NO;
@@ -1435,18 +1559,43 @@ static void SRLClearComposerFill(UIView *view) {
         view.backgroundColor = UIColor.clearColor;
 }
 
+static void SRLUpdateComposerBlur(UIView *bar, UIView *row) {
+    // LSComposerView also hosts the expandable sticker and media sheets.
+    // Follow just the text/button row, including when it grows to several lines.
+    if (!row || row.hidden || CGRectIsEmpty(row.bounds)) {
+        row = SRLSubviewIvar(bar, "_textViewWithButtonsStackView") ?: SRLSubviewIvar(bar, "_textView");
+    }
+    if (!bar.window || !SRLFindThreadVCForView(bar) || row.hidden ||
+        ![row isDescendantOfView:bar] || CGRectIsEmpty(row.bounds)) {
+        SRLSetChatEdgeBlur(bar, CGRectZero, NO);
+        return;
+    }
+    CGRect zone = CGRectIntersection(bar.bounds, [row convertRect:row.bounds toView:bar]);
+    if (CGRectIsEmpty(zone)) {
+        SRLSetChatEdgeBlur(bar, CGRectZero, NO);
+        return;
+    }
+    CGFloat top = CGRectGetMinY(zone) - 18.0;
+    if (bar.clipsToBounds) top = MAX(top, CGRectGetMinY(bar.bounds));
+    CGFloat bottom = MIN(CGRectGetMaxY(bar.bounds), CGRectGetMaxY(zone) + 8.0);
+    CGRect frame = CGRectMake(CGRectGetMinX(bar.bounds), top, CGRectGetWidth(bar.bounds), MAX(0, bottom - top));
+    SRLSetChatEdgeBlur(bar, frame, NO);
+}
+
 static void SRLClearComposerBar(UIView *bar) {
     if (!bar) return;
     SRLClearComposerFill(bar);
-    SRLClearComposerFill(SRLComposerSubview(bar, "_composerStackView"));
-    SRLClearComposerFill(SRLComposerSubview(bar, "_composerBarStackView"));
-    UIView *blur = SRLComposerSubview(bar, "_composerBarBlurBackgroundView");
+    SRLClearComposerFill(SRLSubviewIvar(bar, "_composerStackView"));
+    UIView *row = SRLSubviewIvar(bar, "_composerBarStackView");
+    SRLClearComposerFill(row);
+    UIView *blur = SRLSubviewIvar(bar, "_composerBarBlurBackgroundView");
     if (blur && blur.alpha != 0) blur.alpha = 0;
     // Preserve the native capsule and text-field decoration. Only suppress
     // the full-width backdrop behind the composer row.
-    UIView *backdrop = SRLComposerSubview(bar, "_topBackgroundView");
+    UIView *backdrop = SRLSubviewIvar(bar, "_topBackgroundView");
     if (bar.bounds.size.width > 0 && backdrop.bounds.size.width >= bar.bounds.size.width * 0.95)
         SRLClearComposerFill(backdrop);
+    SRLUpdateComposerBlur(bar, row);
 }
 
 static char SRLBackdropRequested;
@@ -1454,7 +1603,7 @@ static void (*gComposerLayout)(id, SEL);
 static void (*gComposerStackLayout)(id, SEL);
 static void SRLComposerLayout(id controller, SEL cmd) {
     gComposerLayout(controller, cmd);
-    UIView *bar = SRLComposerSubview(controller, "_composerView");
+    UIView *bar = SRLSubviewIvar(controller, "_composerView");
     if (!bar) return;
     SEL hide = sel_registerName("setComposerBackgroundHidden:");
     if (!objc_getAssociatedObject(bar, &SRLBackdropRequested) && [controller respondsToSelector:hide]) {
@@ -1471,6 +1620,8 @@ static void SRLComposerStackLayout(id bar, SEL cmd) {
 
 static VoidObjIMP gComposerDidChange = NULL;
 static void SRLComposerDidChange(id controller, SEL cmd, id input);
+static VoidNoArgIMP gComposerUnmark = NULL;
+static void SRLComposerUnmark(UITextView *input, SEL cmd);
 
 static void SRLInstallCheckedMethod(Class cls, const char *name, const char *encoding,
                                     IMP replacement, void **original) {
@@ -1482,9 +1633,98 @@ static void SRLInstallCheckedMethod(Class cls, const char *name, const char *enc
         SRLReplaceMethod(cls, name, replacement, original);
 }
 
+// Messenger 591 checks this before creating MSGScrollGestureView, showing the
+// swipe-up hint, and updating progress. The chat's normal pan stays installed.
+static BOOL SRLCanOpenDisappearingMode(__unused id cls, __unused SEL cmd,
+    __unused int64_t actor, __unused int32_t type, __unused int64_t parent,
+    __unused id participants, __unused id features, __unused id mailbox) {
+    return NO;
+}
+
+// Both the drag and release handlers stop when the per-thread view is absent.
+// This also covers a context that was created before the hooks were installed.
+static id SRLNoDisappearingGestureView(__unused id context, __unused SEL cmd) {
+    return nil;
+}
+
+static VoidNoArgIMP gExpirationSheetLayout;
+static id (*gExpirationSections)(id, SEL);
+
+static NSArray *SRLExpirationChoices(id controller, Ivar options) {
+    if (!options || ivar_getTypeEncoding(options)[0] != '@') return nil;
+    NSArray *values = object_getIvar(controller, options);
+    if (![values isKindOfClass:NSArray.class] || ![values containsObject:@0]) return nil;
+    for (id value in values) {
+        if (![value isKindOfClass:NSNumber.class]) return nil;
+    }
+    return values;
+}
+
+// The sheet's _didTapRow: indexes these same two arrays. Disable duration taps
+// while leaving the current selection visible and the zero-duration row usable.
+static void SRLLayoutExpirationSheet(id sheet, SEL cmd) {
+    gExpirationSheetLayout(sheet, cmd);
+    Class cls = object_getClass(sheet);
+    Ivar gestures = class_getInstanceVariable(cls, "_gestureRecognizers");
+    if (!gestures || ivar_getTypeEncoding(gestures)[0] != '@') return;
+    NSArray *taps = object_getIvar(sheet, gestures);
+    Ivar options = class_getInstanceVariable(cls, "_uniqueMessageExpirationDurationOptions");
+    NSArray *values = SRLExpirationChoices(sheet, options);
+    if (![taps isKindOfClass:NSArray.class] || taps.count != values.count) return;
+    for (NSUInteger i = 0; i < values.count; i++) {
+        UIGestureRecognizer *tap = taps[i];
+        if ([values[i] intValue] <= 0 || ![tap isKindOfClass:UITapGestureRecognizer.class]) continue;
+        tap.enabled = NO;
+        tap.view.accessibilityTraits |= UIAccessibilityTraitNotEnabled;
+        tap.view.alpha = 0.45;
+    }
+}
+
+// The full settings page captures each duration when building the section.
+// Only filter its display choices. Keep the actual timer and the initial value
+// intact so opening and closing the page cannot change a conversation.
+static id SRLExpirationSections(id controller, SEL cmd) {
+    Class cls = object_getClass(controller);
+    Ivar options = class_getInstanceVariable(cls, "_uniqueMessageExpirationDurationOptions");
+    Ivar selection = class_getInstanceVariable(cls, "_messageExpirationDurationOptionInSeconds");
+    NSArray *values = SRLExpirationChoices(controller, options);
+    if (!values || !selection || strcmp(ivar_getTypeEncoding(selection), "i"))
+        return gExpirationSections(controller, cmd);
+
+    int32_t seconds;
+    memcpy(&seconds, (const uint8_t *)controller + ivar_getOffset(selection), sizeof(seconds));
+    BOOL showCurrent = seconds > 0 && [values containsObject:@(seconds)];
+    NSArray *visible = showCurrent ? @[@0, @(seconds)] : @[@0];
+    if ([visible isEqualToArray:values]) return gExpirationSections(controller, cmd);
+    [values retain];
+    @try {
+        object_setIvarWithStrongDefault(controller, options, visible);
+        return gExpirationSections(controller, cmd);
+    } @finally {
+        object_setIvarWithStrongDefault(controller, options, values);
+        [values release];
+    }
+}
+
+static void SRLInstallDisappearingMessageHooks(void) {
+    static IMP originalCanOpen, originalGestureView;
+    if (originalCanOpen && originalGestureView && gExpirationSheetLayout && gExpirationSections) return;
+    if (!objc_getClass("LSAppDelegate")) return;
+    SRLInstallCheckedMethod(object_getClass(objc_getClass("MSGDisappearingModePluginEntryPointsHelpers")),
+        "canViewerOpenDisappearingModeWithActorID:threadType:parentThreadKey:participants:threadFeatures:mailbox:",
+        "B60@0:8q16i24q28@36@44@52", (IMP)SRLCanOpenDisappearingMode, (void **)&originalCanOpen);
+    SRLInstallCheckedMethod(objc_getClass("MSGDisappearingModePerThreadContext"),
+        "scrollGestureView", "@16@0:8", (IMP)SRLNoDisappearingGestureView, (void **)&originalGestureView);
+    SRLInstallCheckedMethod(objc_getClass("MSGMessageExpirationBottomSheetViewController"),
+        "viewDidLayoutSubviews", "v16@0:8", (IMP)SRLLayoutExpirationSheet, (void **)&gExpirationSheetLayout);
+    SRLInstallCheckedMethod(objc_getClass("MSGMessageExpirationViewController"),
+        "_SectionsModel", "@16@0:8", (IMP)SRLExpirationSections, (void **)&gExpirationSections);
+}
+
 static void SRLInstallLocalPinFallback(void);
 static void SRLInstallHooksIfReady(void) {
     os_unfair_lock_lock(&gInstallLock);
+    SRLInstallDisappearingMessageHooks();
     SRLInstallLocalPinFallback();
     if (!gComposerLayout) {
         Class controller = objc_getClass("LSComposerViewController");
@@ -1499,6 +1739,18 @@ static void SRLInstallHooksIfReady(void) {
     if (!gComposerDidChange)
         SRLReplaceMethod(objc_getClass("LSComposerViewController"), "textViewDidChange:",
                          (IMP)SRLComposerDidChange, (void **)&gComposerDidChange);
+    if (!gComposerUnmark) {
+        Class input = objc_getClass("LSTextView");
+        SEL unmark = @selector(unmarkText);
+        Method method = class_getInstanceMethod(input, unmark);
+        if (method && !strcmp(method_getTypeEncoding(method), "v16@0:8")) {
+            // LSTextView inherits unmarkText on Messenger 591. Override only
+            // the subclass, leaving the shared UITextView implementation alone.
+            gComposerUnmark = (VoidNoArgIMP)method_getImplementation(method);
+            if (!class_addMethod(input, unmark, (IMP)SRLComposerUnmark, method_getTypeEncoding(method)))
+                class_replaceMethod(input, unmark, (IMP)SRLComposerUnmark, method_getTypeEncoding(method));
+        }
+    }
     if (!gChatInstalled) SRLInstallChatHooksLocked();
     os_unfair_lock_unlock(&gInstallLock);
 }
@@ -2301,7 +2553,7 @@ static BOOL SRLIsComposerInput(UITextView *input) {
     return SRLFindThreadVCForView(input) != nil;
 }
 
-static char SRLCaretRectKey, SRLCaretViewKey;
+static char SRLCaretRectKey, SRLCaretViewKey, SRLComposerBoundsKey, SRLLineLiftKey;
 
 static CGRect SRLCaretFrame(UITextView *input) {
     UITextRange *selection = input.selectedTextRange;
@@ -2349,7 +2601,12 @@ static BOOL SRLUpdateGlyphMask(UITextView *input) {
     NSHashTable *hosts = objc_getAssociatedObject(input, &SRLGlyphHostKey);
     UIView *canvas = hosts.anyObject;
     if (!views.count) {
-        if (mask && canvas.layer.mask == mask) canvas.layer.mask = nil;
+        if (mask && canvas.layer.mask == mask) {
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            canvas.layer.mask = nil;
+            [CATransaction commit];
+        }
         objc_setAssociatedObject(input, &SRLGlyphMaskKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         objc_setAssociatedObject(input, &SRLGlyphHostKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         return NO;
@@ -2404,54 +2661,119 @@ static BOOL SRLUpdateGlyphMask(UITextView *input) {
 
 static void SRLClearGlyphs(UITextView *input) {
     NSArray *views = objc_getAssociatedObject(input, &SRLGlyphViewsKey);
-    for (UIView *v in [[views copy] autorelease]) [v removeFromSuperview];
+    if (!views.count && !objc_getAssociatedObject(input, &SRLGlyphMaskKey)) return;
+    // Invalidate the completion blocks before detaching any in-flight letters.
+    [views retain];
     objc_setAssociatedObject(input, &SRLGlyphViewsKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    for (UIView *v in views) [v removeFromSuperview];
+    [views release];
     SRLUpdateGlyphMask(input);
 }
 
-static void SRLRevealTypedGlyphs(UITextView *input) {
-    NSString *before = [[objc_getAssociatedObject(input, &SRLTypedTextKey) retain] autorelease];
-    NSString *text = input.text ?: @"";
-    if (!input.markedTextRange)
-        objc_setAssociatedObject(input, &SRLTypedTextKey, text, OBJC_ASSOCIATION_COPY_NONATOMIC);
-    BOOL canAnimate = input.window && input.isFirstResponder && input.editable &&
-        !input.secureTextEntry && !input.markedTextRange && input.selectedRange.length == 0 &&
-        !UIAccessibilityIsReduceMotionEnabled();
-    if (!canAnimate || !before || ![text hasPrefix:before]) SRLClearGlyphs(input);
-    if (!canAnimate || [text isEqualToString:before]) return;
-    NSUInteger end = input.selectedRange.location;
-    if (!end || end > text.length || text.length < before.length) return;
-    // A late delegate attachment may miss the begin-editing notification.
-    if (!before) before = [text stringByReplacingCharactersInRange:
-        [text rangeOfComposedCharacterSequenceAtIndex:end - 1] withString:@""];
-    NSUInteger count = text.length - before.length;
-    if (count > 16 || count > end) return;
-    if (!count && [text characterAtIndex:end-1] == [before characterAtIndex:end-1]) return;
-    NSRange added = [text rangeOfComposedCharacterSequencesForRange:NSMakeRange(end-MAX(count,1), MAX(count,1))];
-    NSMutableArray *views = objc_getAssociatedObject(input, &SRLGlyphViewsKey);
-    if (!views) {
-        views = [NSMutableArray array];
-        objc_setAssociatedObject(input, &SRLGlyphViewsKey, views, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+static void SRLFinishLineLift(UITextView *input) {
+    CALayer *canvas = objc_getAssociatedObject(input, &SRLLineLiftKey);
+    if (!canvas) return;
+    [canvas removeAnimationForKey:@"srl.lineLift"];
+    objc_setAssociatedObject(input, &SRLLineLiftKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static void SRLStopComposerAnimations(UITextView *input) {
+    SRLFinishLineLift(input);
+    SRLClearGlyphs(input);
+    SRLFinishCaret(input);
+}
+
+static void SRLResetComposerEdit(UITextView *input) {
+    SRLStopComposerAnimations(input);
+    objc_setAssociatedObject(input, &SRLTypedTextKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(input, &SRLCaretRectKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(input, &SRLComposerBoundsKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+// Telex may rewrite an earlier vowel, change only its combining marks, or
+// replace several code units with one. Work in UITextInput's UTF-16 offsets
+// but only draw complete composed characters from the committed string.
+static NSRange SRLComposerEditRange(NSString *before, NSString *text, NSUInteger caret) {
+    NSRange invalid = NSMakeRange(NSNotFound, 0);
+    if (!before || caret > text.length) return invalid;
+    NSUInteger tail = text.length - caret;
+    if (tail > before.length) return invalid;
+    NSUInteger oldEnd = before.length - tail;
+    if (tail && ![[before substringFromIndex:oldEnd] isEqualToString:[text substringFromIndex:caret]])
+        return invalid;
+
+    NSUInteger start = [before commonPrefixWithString:text options:NSLiteralSearch].length;
+    start = MIN(start, MIN(oldEnd, caret));
+    if (start < before.length) start = [before rangeOfComposedCharacterSequenceAtIndex:start].location;
+    if (start < text.length) start = [text rangeOfComposedCharacterSequenceAtIndex:start].location;
+    if (caret - start > 32 || oldEnd - start > 32) return invalid;
+
+    // A tone can move behind the caret. Leave the unchanged end of the word alone.
+    NSUInteger end = caret;
+    while (end > start && oldEnd > start) {
+        NSRange oldPart = [before rangeOfComposedCharacterSequenceAtIndex:oldEnd - 1];
+        NSRange newPart = [text rangeOfComposedCharacterSequenceAtIndex:end - 1];
+        if (NSMaxRange(oldPart) != oldEnd || NSMaxRange(newPart) != end ||
+            oldPart.location < start || newPart.location < start) return invalid;
+        if (![[before substringWithRange:oldPart] isEqualToString:[text substringWithRange:newPart]]) break;
+        oldEnd = oldPart.location;
+        end = newPart.location;
     }
+    NSRange edit = NSMakeRange(start, end - start);
+    if (edit.length > 16 || oldEnd - start > 16) return invalid;
+    if (edit.length && !NSEqualRanges(edit, [text rangeOfComposedCharacterSequencesForRange:edit])) return invalid;
+    return edit;
+}
+
+static CGRect SRLGlyphFrame(UITextView *input, NSRange range) {
+    UITextPosition *a = [input positionFromPosition:input.beginningOfDocument offset:range.location];
+    UITextPosition *b = [input positionFromPosition:input.beginningOfDocument offset:NSMaxRange(range)];
+    if (!a || !b) return CGRectNull;
+    UITextRange *span = [input textRangeFromPosition:a toPosition:b];
+    if (!span) return CGRectNull;
+    CGRect rect = [input firstRectForRange:span];
+    if (CGRectIsEmpty(rect) || CGRectIsInfinite(rect)) {
+        CGRect left = [input caretRectForPosition:a], right = [input caretRectForPosition:b];
+        if (CGRectIsNull(left) || CGRectIsNull(right) || CGRectIsInfinite(left) ||
+            CGRectIsInfinite(right) || fabs(left.origin.y - right.origin.y) > 1) return CGRectNull;
+        rect = CGRectMake(MIN(left.origin.x, right.origin.x), left.origin.y,
+                          fabs(right.origin.x - left.origin.x), left.size.height);
+    }
+    if (CGRectIsEmpty(rect) || CGRectIsInfinite(rect) || !CGRectIntersectsRect(input.bounds, rect))
+        return CGRectNull;
+    return rect;
+}
+
+static BOOL SRLGlyphOnCaretLine(CGRect rect, CGRect caret) {
+    return !CGRectIsNull(rect) && CGRectGetMidY(caret) >= CGRectGetMinY(rect) &&
+        CGRectGetMidY(caret) <= CGRectGetMaxY(rect);
+}
+
+// When a word wraps, its earlier letters move too. Return in the middle of
+// a line instead moves the suffix after the caret. Bound both scans to one row.
+static NSRange SRLMovedLineRange(UITextView *input, NSString *text, CGRect caret, BOOL hardBreak) {
+    NSUInteger start = input.selectedRange.location, end = start;
+    for (NSUInteger i = 0; i < 32; ++i) {
+        if (hardBreak ? end >= text.length : start == 0) break;
+        NSRange part = [text rangeOfComposedCharacterSequenceAtIndex:hardBreak ? end : start - 1];
+        if ([text rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet options:0 range:part].location != NSNotFound ||
+            !SRLGlyphOnCaretLine(SRLGlyphFrame(input, part), caret)) break;
+        if (hardBreak) end = NSMaxRange(part);
+        else start = part.location;
+    }
+    return NSMakeRange(start, end - start);
+}
+
+static void SRLRevealTypedGlyphs(UITextView *input, NSString *text, NSRange added, CGRect caret,
+                                 BOOL replacement, BOOL newLine) {
+    NSMutableArray *covers = [NSMutableArray array];
     [text enumerateSubstringsInRange:added options:NSStringEnumerationByComposedCharacterSequences
-        usingBlock:^(NSString *part, NSRange range, NSRange enclosing, BOOL *stop) {
+        usingBlock:^(NSString *part, NSRange range, __unused NSRange enclosing, __unused BOOL *stop) {
             if (![part stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length ||
                 NSMaxRange(range) > input.textStorage.length ||
                 [input.textStorage attribute:NSAttachmentAttributeName atIndex:range.location effectiveRange:NULL]) return;
-            UITextPosition *a = [input positionFromPosition:input.beginningOfDocument offset:range.location];
-            UITextPosition *b = [input positionFromPosition:input.beginningOfDocument offset:NSMaxRange(range)];
-            if (!a || !b) return;
-            UITextRange *span = [input textRangeFromPosition:a toPosition:b];
-            if (!span) return;
-            CGRect rect = [input firstRectForRange:span];
-            if (CGRectIsEmpty(rect) || CGRectIsInfinite(rect)) {
-                CGRect left = [input caretRectForPosition:a], right = [input caretRectForPosition:b];
-                if (CGRectIsNull(left) || CGRectIsNull(right) || CGRectIsInfinite(left) ||
-                    CGRectIsInfinite(right) || fabs(left.origin.y - right.origin.y) > 1) return;
-                rect = CGRectMake(MIN(left.origin.x, right.origin.x), left.origin.y,
-                                  fabs(right.origin.x - left.origin.x), left.size.height);
-            }
-            if (CGRectIsEmpty(rect) || CGRectIsInfinite(rect) || !CGRectIntersectsRect(input.bounds, rect)) return;
+            CGRect rect = SRLGlyphFrame(input, range);
+            if (!SRLGlyphOnCaretLine(rect, caret)) return;
             UIView *cover = [[[UIView alloc] initWithFrame:rect] autorelease];
             cover.backgroundColor = UIColor.clearColor;
             cover.opaque = NO;
@@ -2466,42 +2788,49 @@ static void SRLRevealTypedGlyphs(UITextView *input) {
             letter.backgroundColor = UIColor.clearColor;
             letter.opaque = NO;
             letter.lineBreakMode = NSLineBreakByClipping;
-            letter.alpha = 0;
-            letter.transform = CGAffineTransformMakeTranslation(0, 5);
+            // Keep the base letter readable throughout repeated Telex updates.
+            letter.alpha = newLine ? 0.65 : (replacement ? 0.84 : 0);
+            CGFloat offset = newLine ? -MIN(10.0, rect.size.height * 0.48) : (replacement ? 1.5 : 5.0);
+            letter.transform = CGAffineTransformMakeTranslation(0, offset);
             [cover addSubview:letter];
             [input addSubview:cover];
-            [views addObject:cover];
-            if (!SRLUpdateGlyphMask(input)) {
-                [views removeObjectIdenticalTo:cover];
-                [cover removeFromSuperview];
-                return;
+            [covers addObject:cover];
+        }];
+    if (!covers.count) return;
+    NSMutableArray *views = objc_getAssociatedObject(input, &SRLGlyphViewsKey);
+    if (!views) {
+        views = [NSMutableArray array];
+        objc_setAssociatedObject(input, &SRLGlyphViewsKey, views, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    [views addObjectsFromArray:covers];
+    if (!SRLUpdateGlyphMask(input)) {
+        SRLClearGlyphs(input);
+        return;
+    }
+    NSTimeInterval duration = newLine ? 0.18 : (replacement ? 0.115 : 0.20);
+    [UIView animateWithDuration:duration delay:0 options:UIViewAnimationOptionCurveEaseOut |
+        UIViewAnimationOptionAllowUserInteraction animations:^{
+            for (UIView *cover in covers) {
+                UIView *letter = cover.subviews.firstObject;
+                letter.alpha = 1;
+                letter.transform = CGAffineTransformIdentity;
             }
-            [UIView animateWithDuration:0.20 delay:0 options:UIViewAnimationOptionCurveEaseOut |
-                UIViewAnimationOptionAllowUserInteraction animations:^{
-                    letter.alpha = 1;
-                    letter.transform = CGAffineTransformIdentity;
-                } completion:^(BOOL finished) {
-                    [cover removeFromSuperview];
-                    [views removeObjectIdenticalTo:cover];
-                    SRLUpdateGlyphMask(input);
-                }];
+        } completion:^(__unused BOOL finished) {
+            if (objc_getAssociatedObject(input, &SRLGlyphViewsKey) != views) return;
+            for (UIView *cover in covers) {
+                [cover removeFromSuperview];
+                [views removeObjectIdenticalTo:cover];
+            }
+            SRLUpdateGlyphMask(input);
         }];
 }
 
-static void SRLAnimateComposerEdit(UITextView *input) {
-    if (!input.isFirstResponder || input.secureTextEntry) return;
-    // Copy the value before replacing the association releases the previous box.
-    NSValue *box = objc_getAssociatedObject(input, &SRLCaretRectKey);
-    CGRect old = box ? box.CGRectValue : CGRectNull;
-    CGRect target = SRLCaretFrame(input);
-    SRLRevealTypedGlyphs(input);
-    objc_setAssociatedObject(input, &SRLCaretRectKey, CGRectIsNull(target) ? nil : [NSValue valueWithCGRect:target],
-                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    // Let UIKit handle wrapping, selection, composition and large jumps.
-    if (CGRectIsNull(old) || CGRectIsNull(target) || fabs(old.origin.y - target.origin.y) > 1 ||
-        fabs(old.origin.x - target.origin.x) > 100) {
+static void SRLAnimateComposerCaret(UITextView *input, CGRect old, CGRect target, BOOL lineChange) {
+    if (lineChange) {
+        // Enter at the destination column so the caret never sweeps across a word.
         SRLFinishCaret(input);
-        return;
+        CGFloat travel = MIN(16.0, target.size.height * 0.75);
+        old = CGRectOffset(target, 0, target.origin.y < old.origin.y ? travel : -travel);
     }
     if (CGRectEqualToRect(old, target)) return;
     UIView *cursor = objc_getAssociatedObject(input, &SRLCaretViewKey);
@@ -2512,6 +2841,7 @@ static void SRLAnimateComposerEdit(UITextView *input) {
         cursor.userInteractionEnabled = NO;
         cursor.accessibilityElementsHidden = YES;
         cursor.backgroundColor = color;
+        cursor.alpha = lineChange ? 0.35 : 1.0;
         cursor.layer.cornerRadius = 0.8;
         objc_setAssociatedObject(input, &SRLCaretViewKey, cursor, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [input addSubview:cursor];
@@ -2528,25 +2858,122 @@ static void SRLAnimateComposerEdit(UITextView *input) {
     [cursorHost bringSubviewToFront:cursor];
     CGRect destination = [input convertRect:target toView:cursorHost];
     NSInteger generation = ++cursor.tag;
-    [UIView animateWithDuration:0.085 delay:0 options:UIViewAnimationOptionBeginFromCurrentState |
+    [UIView animateWithDuration:(lineChange ? 0.16 : 0.085) delay:0 options:UIViewAnimationOptionBeginFromCurrentState |
         UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionCurveEaseOut animations:^{
+            cursor.alpha = 1;
             cursor.frame = destination;
-        } completion:^(BOOL finished) {
+        } completion:^(__unused BOOL finished) {
             if (cursor.tag == generation && objc_getAssociatedObject(input, &SRLCaretViewKey) == cursor)
                 SRLFinishCaret(input);
         }];
 }
 
+static void SRLAnimateComposerEdit(UITextView *input, BOOL allowLayoutRetry) {
+    if (!input.isFirstResponder || input.secureTextEntry) {
+        SRLResetComposerEdit(input);
+        return;
+    }
+    if (input.markedTextRange) {
+        // Keep the last committed text and caret until the IME commits.
+        SRLStopComposerAnimations(input);
+        return;
+    }
+
+    NSString *before = objc_getAssociatedObject(input, &SRLTypedTextKey);
+    NSString *text = input.text ?: @"";
+    NSValue *box = objc_getAssociatedObject(input, &SRLCaretRectKey);
+    CGRect old = box ? box.CGRectValue : CGRectNull;
+    CGRect target = SRLCaretFrame(input);
+    // Messenger can resize the input one pass after Return. Keep the original
+    // baseline until the new row is on screen, even if another key arrives.
+    if (allowLayoutRetry && CGRectIsNull(target) && input.window &&
+        input.selectedTextRange.empty && !UIAccessibilityIsReduceMotionEnabled()) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [input.superview layoutIfNeeded];
+            SRLAnimateComposerEdit(input, NO);
+        });
+        return;
+    }
+    NSValue *bounds = objc_getAssociatedObject(input, &SRLComposerBoundsKey);
+    BOOL layoutChanged = !bounds || !CGRectEqualToRect(bounds.CGRectValue, input.bounds);
+    BOOL changed = before && ![before isEqualToString:text];
+    NSUInteger caret = input.selectedRange.location;
+    NSRange edit = NSMakeRange(NSNotFound, 0);
+    if (changed && !CGRectIsNull(old) && !CGRectIsNull(target))
+        edit = SRLComposerEditRange(before, text, caret);
+    BOOL replacement = before.length + edit.length > text.length;
+
+    objc_setAssociatedObject(input, &SRLTypedTextKey, text, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    objc_setAssociatedObject(input, &SRLComposerBoundsKey, [NSValue valueWithCGRect:input.bounds],
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(input, &SRLCaretRectKey, CGRectIsNull(target) ? nil : [NSValue valueWithCGRect:target],
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (!changed && !layoutChanged && CGRectEqualToRect(old, target)) return;
+    if (edit.location == NSNotFound || !text.length) {
+        SRLStopComposerAnimations(input);
+        return;
+    }
+
+    BOOL insertedBreak = [text rangeOfCharacterFromSet:NSCharacterSet.newlineCharacterSet
+                                                options:0 range:edit].location != NSNotFound;
+    BOOL lineChange = insertedBreak || fabs(old.origin.y - target.origin.y) > target.size.height * 0.5;
+    SRLFinishLineLift(input);
+    if (lineChange || layoutChanged || replacement || NSMaxRange(edit) != text.length)
+        SRLClearGlyphs(input);
+
+    if (lineChange && edit.length) {
+        BOOL emptyLine = caret > 0 && [NSCharacterSet.newlineCharacterSet characterIsMember:[text characterAtIndex:caret - 1]];
+        edit = SRLMovedLineRange(input, text, target, emptyLine);
+        if (!edit.length && emptyLine) {
+            // At the end of a message Return has no new glyph. Ease the previous
+            // lines upward with the growing field, leaving the capsule in place.
+            UIView *canvas = SRLFindGlyphCanvas(input, 5);
+            CABasicAnimation *lift = [CABasicAnimation animationWithKeyPath:@"transform.translation.y"];
+            lift.additive = YES;
+            lift.fromValue = @(MIN(12.0, target.size.height * 0.55));
+            lift.toValue = @0;
+            lift.duration = 0.16;
+            lift.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+            [canvas.layer addAnimation:lift forKey:@"srl.lineLift"];
+            objc_setAssociatedObject(input, &SRLLineLiftKey, canvas.layer, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    }
+    if (edit.length) SRLRevealTypedGlyphs(input, text, edit, target, replacement, lineChange);
+    SRLAnimateComposerCaret(input, old, target, lineChange);
+}
+
 static char SRLComposerPendingKey;
 static void SRLQueueComposerEdit(UITextView *input) {
-    if (![input isKindOfClass:UITextView.class] || input.secureTextEntry ||
-        objc_getAssociatedObject(input, &SRLComposerPendingKey)) return;
+    if (![input isKindOfClass:UITextView.class] || input.secureTextEntry || !input.isFirstResponder) return;
+    // A keyboard can mark, replace and commit within one run-loop pass. Drop
+    // stale covers immediately, but diff once after the final layout.
+    if (input.markedTextRange) {
+        SRLStopComposerAnimations(input);
+    } else if (objc_getAssociatedObject(input, &SRLGlyphViewsKey)) {
+        NSString *before = objc_getAssociatedObject(input, &SRLTypedTextKey);
+        NSString *text = input.text ?: @"";
+        NSValue *bounds = objc_getAssociatedObject(input, &SRLComposerBoundsKey);
+        BOOL extendsGlyph = text.length > before.length &&
+            [text rangeOfComposedCharacterSequenceAtIndex:before.length].location < before.length;
+        if (!before || input.selectedRange.location != text.length || ![text hasPrefix:before] ||
+            extendsGlyph || !CGRectEqualToRect(bounds.CGRectValue, input.bounds))
+            SRLClearGlyphs(input);
+    }
+    if (objc_getAssociatedObject(input, &SRLComposerPendingKey)) return;
     objc_setAssociatedObject(input, &SRLComposerPendingKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     dispatch_async(dispatch_get_main_queue(), ^{
-        objc_setAssociatedObject(input, &SRLComposerPendingKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [input.superview layoutIfNeeded];
-        SRLAnimateComposerEdit(input);
+        [input layoutIfNeeded];
+        objc_setAssociatedObject(input, &SRLComposerPendingKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        SRLAnimateComposerEdit(input, YES);
     });
+}
+
+// Some keyboards clear marked text without issuing a second textDidChange:.
+static void SRLComposerUnmark(UITextView *input, SEL cmd) {
+    BOOL composing = input.markedTextRange != nil;
+    gComposerUnmark(input, cmd);
+    if (composing && SRLIsComposerInput(input)) SRLQueueComposerEdit(input);
 }
 
 static void SRLComposerDidChange(id controller, SEL cmd, id input) {
@@ -2567,16 +2994,12 @@ static void SRLInit(void) {
                         object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
                             UITextView *input = note.object;
                             if (!SRLIsComposerInput(input)) return;
-                            objc_setAssociatedObject(input, &SRLTypedTextKey, input.text ?: @"", OBJC_ASSOCIATION_COPY_NONATOMIC);
+                            SRLAnimateComposerEdit(input, NO);
                             SRLQueueComposerEdit(input);
                         }];
                     [[NSNotificationCenter defaultCenter] addObserverForName:UITextViewTextDidEndEditingNotification
                         object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
-                            UITextView *input = note.object;
-                            SRLFinishCaret(input);
-                            SRLClearGlyphs(input);
-                            objc_setAssociatedObject(input, &SRLTypedTextKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                            objc_setAssociatedObject(input, &SRLCaretRectKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                            SRLResetComposerEdit(note.object);
                         }];
                     [[NSNotificationCenter defaultCenter] addObserverForName:UITextViewTextDidChangeNotification
                         object:nil queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
