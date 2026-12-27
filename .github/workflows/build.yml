@@ -5,6 +5,9 @@ on:
   push:
     paths:
       - 'Tweak.m'
+      - 'W00TLiquidTabs.swift'
+      - 'W00TAccent.h'
+      - 'W00TPerformance.h'
       - 'w00tanti.m'
       - 'W00TLayout.m'
       - 'Makefile'

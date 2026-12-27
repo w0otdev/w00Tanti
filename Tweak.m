@@ -5,8 +5,10 @@
 #import <CoreFoundation/CoreFoundation.h>
 #import <CommonCrypto/CommonDigest.h>
 #import <Foundation/Foundation.h>
+#import <ImageIO/ImageIO.h>
 #import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <string.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -113,6 +115,7 @@ static VoidNoArgIMP gOrigTitleViewTintDidChange = NULL;
     BOOL appeared;
     BOOL userDragged;
     BOOL settled;
+    BOOL focusPending;
 }
 @end
 
@@ -199,16 +202,18 @@ static BOOL SRLScrollCollectionViewToBottom(id mlvc) {
 
 static void SRLScheduleInitialBottomFocus(id mlvc) {
     SRLFocusState *st = SRLGetFocusState(mlvc);
-    if (st->settled || st->userDragged || SRLHasExplicitMessageAnchor(mlvc)) return;
+    if (st->settled || st->userDragged || st->focusPending || SRLHasExplicitMessageAnchor(mlvc)) return;
 
+    // Coalesce model updates and viewDidAppear into one layout follow-up.
+    st->focusPending = YES;
     SRLScrollCollectionViewToBottom(mlvc);
     dispatch_async(dispatch_get_main_queue(), ^{
         SRLFocusState *asyncState = SRLGetFocusState(mlvc);
-        if (!asyncState->userDragged && !asyncState->settled) {
-            if (SRLScrollCollectionViewToBottom(mlvc) && asyncState->appeared) {
-                asyncState->settled = YES;
-            }
+        if (!asyncState->userDragged && !asyncState->settled &&
+            SRLScrollCollectionViewToBottom(mlvc) && asyncState->appeared) {
+            asyncState->settled = YES;
         }
+        asyncState->focusPending = NO;
     });
 }
 
@@ -310,7 +315,7 @@ static void hook_listDidUpdate(id self, SEL _cmd, id oldVMs, id newVMs, id diffR
     SRLForceDisableReadReceipts(self);
 
     SRLFocusState *st = SRLGetFocusState(self);
-    if (!st->settled && !st->userDragged && !SRLHasExplicitMessageAnchor(self)) {
+    if (!st->settled && !st->userDragged && !st->focusPending && !SRLHasExplicitMessageAnchor(self)) {
         SEL countSel = @selector(count);
         if (newVMs && [newVMs respondsToSelector:countSel]) {
             NSUInteger count = ((NSUInteger (*)(id, SEL))objc_msgSend)(newVMs, countSel);
@@ -435,6 +440,7 @@ static void SRLApplyReadableShadowToView(UIView *view, BOOL isAvatar, UIColor *f
 }
 
 - (void)srl_updateIconForDark:(BOOL)isDark {
+    if (showingDark == isDark && [self imageForState:UIControlStateNormal]) return;
     showingDark = isDark;
     NSString *sym = isDark ? @"sun.max.fill" : @"moon.fill";
     UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:19.0 weight:UIImageSymbolWeightMedium];
@@ -1037,7 +1043,8 @@ static void SRLApplyFullscreenHeaderForThreadVC(id vc) {
     }
 
     UINavigationItem *navItem = vcObj.navigationItem;
-    if (navItem && ![objc_getAssociatedObject(navItem, kSRLFullscreenNavItemKey) boolValue]) {
+    BOOL refreshBar = navItem && ![objc_getAssociatedObject(navItem, kSRLFullscreenNavItemKey) boolValue];
+    if (refreshBar) {
         objc_setAssociatedObject(navItem, kSRLFullscreenNavItemKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         UINavigationBarAppearance *app = SRLTransparentNavBarAppearance();
         navItem.standardAppearance = app;
@@ -1059,17 +1066,20 @@ static void SRLApplyFullscreenHeaderForThreadVC(id vc) {
             SEL setBlurSel = sel_registerName("setDisableBlurEffect:");
             if (api && [api respondsToSelector:setBlurSel]) {
                 SRLChatThemeState *st = SRLGetChatThemeState(vc);
-                if (st && !st->savedNavBarBlurState && [api respondsToSelector:getBlurSel]) {
-                    st->prevNavBarBlurDisabled = ((BOOL (*)(id, SEL))objc_msgSend)(api, getBlurSel);
+                BOOL canRead = [api respondsToSelector:getBlurSel];
+                BOOL disabled = canRead && ((BOOL (*)(id, SEL))objc_msgSend)(api, getBlurSel);
+                if (st && !st->savedNavBarBlurState && canRead) {
+                    st->prevNavBarBlurDisabled = disabled;
                     st->savedNavBarBlurState = YES;
                 }
-                ((void (*)(id, SEL, BOOL))objc_msgSend)(api, setBlurSel, YES);
+                if (!disabled) {
+                    ((void (*)(id, SEL, BOOL))objc_msgSend)(api, setBlurSel, YES);
+                    refreshBar = YES;
+                }
             }
         }
-        [nc.navigationBar setNeedsLayout];
-        if (navItem.titleView) {
-            SRLApplyShadowsToThreadTitleView(navItem.titleView);
-        }
+        if (refreshBar || !objc_getAssociatedObject(nc.navigationBar, kSRLNavBarHidBgKey))
+            [nc.navigationBar setNeedsLayout];
         for (UIBarButtonItem *item in navItem.leftBarButtonItems) {
             if (item.customView) SRLApplyShadowToHeaderButtonTree(item.customView, 0);
         }
@@ -1310,7 +1320,7 @@ static void hook_mdsNavBarLayoutSubviews(id self, SEL _cmd) {
             }
         }
     }
-    if (isChat) {
+    if (isChat && !didHidBefore) {
         objc_setAssociatedObject(bar, kSRLNavBarHidBgKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     } else if (restoredAny) {
         objc_setAssociatedObject(bar, kSRLNavBarHidBgKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -1846,10 +1856,12 @@ static void SRLInstallDisappearingMessageHooks(void) {
         "_SectionsModel", "@16@0:8", (IMP)SRLExpirationSections, (void **)&gExpirationSections);
 }
 
+static void SRLInstallLiquidTabs(void);
 static void SRLInstallLocalPinFallback(void);
 static void SRLInstallHooksIfReady(void) {
     os_unfair_lock_lock(&gInstallLock);
     SRLInstallDarkTrayHooks();
+    SRLInstallLiquidTabs();
     SRLInstallDisappearingMessageHooks();
     SRLInstallLocalPinFallback();
     if (!gComposerLayout) {
@@ -1883,16 +1895,21 @@ static void SRLInstallHooksIfReady(void) {
     os_unfair_lock_unlock(&gInstallLock);
 }
 
+// Registration synchronously enumerates all previously loaded images. A
+// single scan after registration covers those, including lazy dependencies.
+static _Atomic(BOOL) gWatchNewImages;
 static void SRLImageAddedCallback(const struct mach_header *mh, intptr_t vmaddr_slide) {
     (void)mh;
     (void)vmaddr_slide;
-    SRLInstallHooksIfReady();
+    if (atomic_load_explicit(&gWatchNewImages, memory_order_relaxed)) SRLInstallHooksIfReady();
 }
 
 // Messenger uses semantic MDS colors. Facebook uses the window's UIKit tint.
 static BOOL SRLIsFacebookApp(void) {
     return [NSBundle.mainBundle.executablePath.lastPathComponent isEqualToString:@"Facebook"];
 }
+
+#import "W00TPerformance.h"
 
 static NSString *SRLAccentKey(void) {
     return SRLIsFacebookApp() ? W00TFacebookAccentKey : @"W00TLocalMessengerAccent_v2";
@@ -1992,6 +2009,61 @@ static id SRLMessengerViewKey(id theme, SEL cmd, UIView *view) {
 
 static id SRLMessengerKey(id theme, SEL cmd) {
     return SRLAccentCacheKey(theme, gOriginalMDSKey(theme, cmd));
+}
+
+// The iOS 26 SwiftUI strip sits in Messenger's existing floating bar so it
+// follows navigation transitions, safe areas and the trailing accessory.
+@interface W00TLiquidTabs : NSObject
++ (void)syncBar:(UIView *)bar indicator:(UIView *)indicator accent:(UIColor *)accent;
+@end
+
+static VoidNoArgIMP gModernTabLayout;
+static void (*gModernTabSelected)(UIControl *, SEL, BOOL);
+static Class gModernTabClass;
+static Ivar gTabIndicator;
+
+static void SRLModernTabLayout(UIView *bar, SEL cmd) {
+    gModernTabLayout(bar, cmd);
+    // The Swift optional is a strong UIView reference. Match it to a live
+    // child before passing it to Swift, even while MDS rebuilds the buttons.
+    ptrdiff_t offset = ivar_getOffset(gTabIndicator);
+    if (offset < 0 || (size_t)offset + sizeof(id) > class_getInstanceSize(gModernTabClass)) return;
+    const void *pointer = NULL;
+    memcpy(&pointer, (const uint8_t *)bar + offset, sizeof(pointer));
+    UIView *indicator = nil;
+    for (UIView *child in bar.subviews) {
+        if ((const void *)child == pointer) {
+            indicator = child;
+            break;
+        }
+    }
+    NSInteger row = atomic_load(&gMessengerAccentRow);
+    [W00TLiquidTabs syncBar:bar indicator:indicator accent:row >= 0 ? SRLAccentColor(row) : nil];
+}
+
+static void SRLModernTabSelected(UIControl *button, SEL cmd, BOOL selected) {
+    BOOL changed = button.isSelected != selected;
+    gModernTabSelected(button, cmd, selected);
+    // Programmatic tab changes go through the same button setter as taps.
+    if (changed && [button.superview isKindOfClass:gModernTabClass]) [button.superview setNeedsLayout];
+}
+
+static void SRLInstallLiquidTabs(void) {
+    if (gModernTabLayout && gModernTabSelected) return;
+    if (@available(iOS 26.0, *)) {
+        if (!objc_getClass("LSAppDelegate")) return;
+        Class bar = objc_getClass("_TtC15MDSModernTabBar15MDSModernTabBar");
+        Class button = objc_getClass("_TtC15MDSModernTabBar21MDSModernTabBarButton");
+        if (!bar || !button) return;
+        Ivar indicator = class_getInstanceVariable(bar, "selectionIndicatorView");
+        if (!indicator) return;
+        gModernTabClass = bar;
+        gTabIndicator = indicator;
+        SRLInstallCheckedMethod(bar, "layoutSubviews", "v16@0:8",
+                                (IMP)SRLModernTabLayout, (void **)&gModernTabLayout);
+        SRLInstallCheckedMethod(button, "setSelected:", "v20@0:8B16",
+                                (IMP)SRLModernTabSelected, (void **)&gModernTabSelected);
+    }
 }
 
 static void SRLRefreshMessengerAccent(UIWindow *window) {
@@ -2134,6 +2206,7 @@ static void SRLAttachAccentPicker(UIWindow *window) {
 static NSString * const SRLPinsKey = @"SRLLocalPins_v1";
 static char SRLPinRequestKey, SRLInboxButtonKey;
 static NSHashTable *SRLInboxHosts;
+static NSUInteger SRLInboxPinCount = NSNotFound;
 static void SRLUpdateInboxButton(UIViewController *host);
 typedef void (*SRLRowAction)(id, SEL, id, id, id, int64_t, int64_t, double, id);
 static SRLRowAction SRLNativePinRow, SRLNativeUnpinRow;
@@ -2142,7 +2215,8 @@ static void (*SRLNativePinLimit)(id, SEL, id, id);
 static void (*SRLNativePinKey)(id, SEL, id, int64_t, int64_t, int, id, BOOL, id);
 static void (*SRLInboxLayout)(id, SEL);
 
-static void SRLPinsChanged(void) {
+static void SRLPinsChanged(NSUInteger count) {
+    SRLInboxPinCount = count;
     for (UIViewController *host in SRLInboxHosts.allObjects) SRLUpdateInboxButton(host);
 }
 
@@ -2161,7 +2235,7 @@ static void SRLRecordPin(NSDictionary *request, BOOL remove) {
         [pins insertObject:@{@"id":key, @"name":name.length ? name : key} atIndex:0];
     }
     [defaults setObject:pins forKey:SRLPinsKey];
-    SRLPinsChanged();
+    SRLPinsChanged(pins.count);
 }
 
 static NSDictionary *SRLPinRowInfo(id row) {
@@ -2347,7 +2421,9 @@ static void SRLCollectStickerArtwork(UIView *view, NSMutableArray *images) {
 
 // Keep a bounded, opt-in collection only while the same picker is open.
 static char SRLStickerBatchKey;
-@interface SRLStickerBatch : NSObject
+@interface SRLStickerBatch : NSObject {
+    NSHashTable<UIImage *> *_encodedImages;
+}
 @property(nonatomic, retain) NSMutableOrderedSet *artwork;
 @property(nonatomic, retain) NSHashTable *picker;
 @property(nonatomic, assign) NSUInteger misses;
@@ -2377,13 +2453,25 @@ static UIView *SRLStickerGrid(UIView *view) {
 - (void)dealloc {
     [_artwork release];
     [_picker release];
+    [_encodedImages release];
     [super dealloc];
 }
 - (void)collect:(NSArray *)images {
+    // Visible cells often keep the same UIImage for many collection ticks.
+    // Remember the identity weakly so offscreen artwork can be released.
+    if (!_encodedImages) {
+        _encodedImages = [[NSHashTable alloc] initWithOptions:NSPointerFunctionsWeakMemory |
+                            NSPointerFunctionsObjectPointerPersonality capacity:0];
+    }
     for (UIImage *image in images) {
         if (self.artwork.count >= 150) break;
-        NSData *png = UIImagePNGRepresentation(image);
-        if (png.length && png.length <= 512 * 1024) [self.artwork addObject:png];
+        if ([_encodedImages containsObject:image]) continue;
+        @autoreleasepool {
+            NSData *png = UIImagePNGRepresentation(image);
+            if (!png.length) continue;
+            [_encodedImages addObject:image];
+            if (png.length <= 512 * 1024) [self.artwork addObject:png];
+        }
     }
 }
 @end
@@ -2393,6 +2481,9 @@ static UICollectionViewCell *SRLStickerCellAtPoint(UIView *hit, CGPoint point) {
         if ([view isKindOfClass:UIControl.class]) return nil;
         if (![view isKindOfClass:UICollectionView.class]) continue;
         UICollectionView *grid = (UICollectionView *)view;
+        // The window recognizer sees every tap. Ordinary selectable lists
+        // already have their own handler and need no cell hit-testing here.
+        if (grid.allowsSelection || grid.dragging || grid.decelerating || grid.isEditing) return nil;
         NSIndexPath *path = [grid indexPathForItemAtPoint:[hit.window convertPoint:point toView:grid]];
         UICollectionViewCell *cell = path ? [grid cellForItemAtIndexPath:path] : nil;
         if ([cell isKindOfClass:NSClassFromString(@"LSStickerPickerCollectionViewCell")] ||
@@ -2495,11 +2586,13 @@ static const uint8_t *SRLStickerCore(void) {
 // Generated MSGModel accessors and the media bundle initializer in Messenger 591.
 @interface NSObject (SRLStickerModels)
 + (id)identifierForStickerData:(NSData *)png fileNameFriendly:(BOOL)friendly;
++ (NSURL *)_filePathForKey:(NSString *)key;
 - (NSString *)remodelTypeName;
 - (id)objectValueAtFieldIndex:(NSUInteger)index;
 - (void)setObjectValue:(id)value forFieldIndex:(NSUInteger)index;
 - (id)stickerSendModel;
 - (id)stickerId;
+- (NSURL *)mediaURL;
 - (id)initWithMediaURL:(NSURL *)url fallbackURLPath:(NSString *)path urlExpirationTimestampMs:(int64_t)expiry;
 @end
 
@@ -2517,25 +2610,130 @@ static NSString *SRLStickerKey(id identifier) {
     return [key isKindOfClass:NSString.class] && [key length] ? key : nil;
 }
 
-static NSURL *SRLStickerSendURL(NSString *key) {
-    if (key.length != SRLStickerKeyLength) return nil;
+static NSData *SRLVerifiedStickerData(NSURL *file, NSString *key) {
+    if (![file isKindOfClass:NSURL.class] || !file.isFileURL) return nil;
+    NSData *data = [NSData dataWithContentsOfURL:file options:NSDataReadingMappedIfSafe error:nil];
+    NSString *actual = SRLStickerKey(SRLStickerIdentifier(data));
+    return [actual.lowercaseString isEqualToString:key.lowercaseString] ? data : nil;
+}
+
+static NSData *SRLLocalStickerData(NSString *key) {
+    // Only a file-friendly cutout ID may be appended to the local_assets URL.
+    static NSCharacterSet *nonHex;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        nonHex = [[[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdefABCDEF"] invertedSet] retain];
+    });
+    if (key.length != SRLStickerKeyLength || [key rangeOfCharacterFromSet:nonHex].location != NSNotFound) return nil;
+
+    // Both the cutout editor and the PNG importer save through this store.
+    // Resolve its current container instead of trusting a cached picker path.
+    Class store = NSClassFromString(@"MSGLocalAssetsStore");
+    Method path = class_getClassMethod(store, @selector(_filePathForKey:));
+    if (path && !strcmp(method_getTypeEncoding(path), "@24@0:8@16")) {
+        NSData *native = SRLVerifiedStickerData([store _filePathForKey:key], key);
+        if (native) return native;
+    }
+
     NSDictionary *sources = SRLStickerSources();
     NSURL *file = nil;
     @synchronized (sources) {
         file = [[sources[key.lowercaseString] retain] autorelease];
     }
-    if (!file) return nil;
-    NSData *png = [NSData dataWithContentsOfURL:file options:NSDataReadingMappedIfSafe error:nil];
-    if (![key isEqualToString:SRLStickerKey(SRLStickerIdentifier(png))]) return nil;
+    return SRLVerifiedStickerData(file, key);
+}
 
-    // The native uploader opens the URL asynchronously. Overlapping taps
-    // need independent files, even when the picker reuses its send model.
-    NSString *temporary = [NSUUID.UUID.UUIDString stringByAppendingPathExtension:@"png"];
+// Diagnostics for the custom-sticker send path: Documents/w00tsticker.log (rare events only).
+static void SRLStickerLog(NSString *format, ...) NS_FORMAT_FUNCTION(1, 2);
+static void SRLStickerLog(NSString *format, ...) {
+    va_list args;
+    va_start(args, format);
+    NSString *msg = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    NSDate *now = [[NSDate alloc] init];
+    static dispatch_queue_t queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        queue = dispatch_queue_create("com.w00t.sticker.log", DISPATCH_QUEUE_SERIAL);
+    });
+    dispatch_async(queue, ^{
+        @autoreleasepool {
+            NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+            if (!docs.length) return;
+            NSString *path = [docs stringByAppendingPathComponent:@"w00tsticker.log"];
+            NSFileManager *fm = NSFileManager.defaultManager;
+            if ([[fm attributesOfItemAtPath:path error:nil] fileSize] > 256 * 1024) [fm removeItemAtPath:path error:nil];
+            if (![fm fileExistsAtPath:path]) [fm createFileAtPath:path contents:nil attributes:nil];
+            NSString *line = [NSString stringWithFormat:@"%@ %@\n", now, msg];
+            @try {
+                NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:path];
+                [fh seekToEndOfFile];
+                [fh writeData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+                [fh closeFile];
+            } @catch (NSException *e) {
+                (void)e;
+            }
+        }
+    });
+    [now release];
+    [msg release];
+}
+
+// File names of the per-send upload copies we created. Matching by our unique file name survives the
+// URL being rebuilt from the message store (a new NSURL instance loses associated objects).
+static NSMutableSet<NSString *> *SRLStickerUploadNames(void) {
+    static NSMutableSet *names;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        names = [[NSMutableSet alloc] init];
+    });
+    return names;
+}
+
+static BOOL SRLIsStickerUploadFile(NSURL *url) {
+    if (![url isKindOfClass:NSURL.class] || !url.isFileURL) return NO;
+    NSString *name = url.lastPathComponent;
+    NSMutableSet *names = SRLStickerUploadNames();
+    BOOL ours = NO;
+    @synchronized (names) {
+        ours = name.length && [names containsObject:name];
+    }
+    if (!ours) {
+        // After a relaunch the in-memory list is gone but a pending retry still points at our tmp copy.
+        NSString *base = name.stringByDeletingPathExtension;
+        NSString *dir = url.URLByDeletingLastPathComponent.path.stringByStandardizingPath;
+        ours = base.length == 36 && [[[NSUUID alloc] initWithUUIDString:base] autorelease] != nil &&
+               [dir isEqualToString:NSTemporaryDirectory().stringByStandardizingPath];
+    }
+    return ours && [NSFileManager.defaultManager fileExistsAtPath:url.path];
+}
+
+static NSURL *SRLStickerSendURL(NSData *data, NSString **mime) {
+    // Messenger's local file has no extension. Preserve the original bytes
+    // and identifier, including when the editor supplied a non-PNG image.
+    CGImageSourceRef source = CGImageSourceCreateWithData((CFDataRef)data, NULL);
+    if (!source) return nil;
+    NSString *identifier = (NSString *)CGImageSourceGetType(source);
+    UTType *type = identifier && CGImageSourceGetCount(source) ? [UTType typeWithIdentifier:identifier] : nil;
+    CFRelease(source);
+    if (![type conformsToType:UTTypeImage] || !type.preferredFilenameExtension || !type.preferredMIMEType) return nil;
+    *mime = type.preferredMIMEType;
+
+    // Give each asynchronous upload its own file. The native store stays
+    // available for subsequent taps and for sends in another conversation.
+    NSString *temporary = [NSUUID.UUID.UUIDString stringByAppendingPathExtension:type.preferredFilenameExtension];
     NSURL *url = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:temporary]];
-    if (![png writeToURL:url options:NSDataWritingWithoutOverwriting error:nil]) return nil;
+    if (![data writeToURL:url options:NSDataWritingWithoutOverwriting error:nil]) return nil;
+    NSMutableSet *names = SRLStickerUploadNames();
+    @synchronized (names) {
+        [names addObject:temporary];
+    }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3600LL * NSEC_PER_SEC),
                    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         [NSFileManager.defaultManager removeItemAtURL:url error:nil];
+        @synchronized (names) {
+            [names removeObject:temporary];
+        }
     });
     return url;
 }
@@ -2544,18 +2742,46 @@ static id SRLStickerInputForSend(id required) {
     if (![required isKindOfClass:NSClassFromString(@"MSGSendMessageStickerRequiredInput")]) return required;
     id model = [required stickerSendModel];
     if (![model isKindOfClass:NSClassFromString(@"MSGStickerSendModel")]) return required;
-    NSURL *url = SRLStickerSendURL(SRLStickerKey([model stickerId]));
-    if (!url) return required;
+    NSString *key = SRLStickerKey([model stickerId]);
+    if (!key) return required;
+    id info = [model objectValueAtFieldIndex:3];
+    if (info && ![info isKindOfClass:NSClassFromString(@"LSMediaURLInfoBundle")]) {
+        SRLStickerLog(@"send %@: unexpected info bundle %@, native send", key, NSStringFromClass([info class]));
+        return required;
+    }
+    NSURL *existing = [info mediaURL];
+    if (existing.scheme.length && !existing.isFileURL) {
+        SRLStickerLog(@"send %@: already has remote URL %@, native send", key, existing.scheme);
+        return required;
+    }
+    NSData *data = SRLLocalStickerData(key);
+    if (!data) {
+        SRLStickerLog(@"send %@: no verified local image (store or W00TStickers), native send", key);
+        return required;
+    }
 
-    id bundle = [[[NSClassFromString(@"LSMediaURLInfoBundle") alloc] initWithMediaURL:url
-        fallbackURLPath:nil urlExpirationTimestampMs:0] autorelease];
     id sendModel = [[model copy] autorelease];
     id sendInput = [[required copy] autorelease];
-    if (!bundle || !sendModel || sendModel == model || !sendInput || sendInput == required) return required;
+    if (!sendModel || sendModel == model || !sendInput || sendInput == required) return required;
+    NSString *mime = nil;
+    NSURL *url = SRLStickerSendURL(data, &mime);
+    if (!url) {
+        SRLStickerLog(@"send %@: could not write upload copy (%lu bytes), native send", key, (unsigned long)data.length);
+        return required;
+    }
+    id bundle = [[[NSClassFromString(@"LSMediaURLInfoBundle") alloc] initWithMediaURL:url
+        fallbackURLPath:nil urlExpirationTimestampMs:0] autorelease];
+    NSURL *uploadURL = [bundle mediaURL];
+    if (![uploadURL isEqual:url]) {
+        SRLStickerLog(@"send %@: info bundle rewrote URL to %@, native send", key, uploadURL);
+        return required;
+    }
+    SRLStickerLog(@"send %@: using upload copy %@ (%@, %lu bytes)", key, url.lastPathComponent, mime, (unsigned long)data.length);
+
     // Field indices are specific to the checked 591 image. Keep the original
     // sticker ID for Favorites and Recents, replacing only this send's asset.
     [sendModel setObjectValue:bundle forFieldIndex:3]; // staticInfoBundle
-    [sendModel setObjectValue:@"image/png" forFieldIndex:4]; // staticMimeType
+    [sendModel setObjectValue:mime forFieldIndex:4]; // staticMimeType
     [sendInput setObjectValue:sendModel forFieldIndex:0]; // stickerSendModel
     return sendInput;
 }
@@ -2565,10 +2791,48 @@ static void SRLSendSticker(id cls, SEL cmd, id input, id required, id optional) 
     SRLNativeSendSticker(cls, cmd, input, SRLStickerInputForSend(required), optional);
 }
 
+// MBUIMediaSpec is passed by value on arm64. Forward the full struct for
+// every request outside the local custom-sticker upload path.
+typedef struct {
+    CGSize size;
+    int32_t contentMode;
+    double scale;
+    double cornerRadii[4];
+    int32_t mediaType;
+    struct { uint8_t mode; float radius; } blur;
+} SRLStickerMediaSpec;
+_Static_assert(sizeof(SRLStickerMediaSpec) == 80, "Unexpected MBUIMediaSpec layout");
+
+typedef void (^SRLStickerMediaCompletion)(id media, NSURL *fileURL, id error);
+static id (*SRLNativeStickerMediaLoad)(id, SEL, NSURL *, id, SRLStickerMediaSpec, NSString *,
+                                       BOOL, SRLStickerMediaCompletion);
+
+static id SRLLoadStickerMedia(id manager, SEL cmd, NSURL *url, id mediaID, SRLStickerMediaSpec spec,
+                              NSString *source, BOOL cacheOnly, SRLStickerMediaCompletion completion) {
+    // MSGTamResendCustomSticker reads the image from MSGLocalAssetsStore,
+    // then requests the upload file from cache. A new per-send URL has no
+    // cache entry. Supply our verified copy once to the same continuation.
+    if (cacheOnly && completion && SRLIsStickerUploadFile(url)) {
+        SRLStickerLog(@"upload: served %@ for cache-only load (source=%@)", url.lastPathComponent, source);
+        dispatch_async(dispatch_get_main_queue(), ^{ completion(nil, url, nil); });
+        return nil;
+    }
+    if (url.isFileURL && [url.path hasPrefix:NSTemporaryDirectory()]) {
+        SRLStickerLog(@"upload: passed %@ to native (cacheOnly=%d source=%@)", url.lastPathComponent, (int)cacheOnly, source);
+    }
+    return SRLNativeStickerMediaLoad(manager, cmd, url, mediaID, spec, source, cacheOnly, completion);
+}
+
 static void SRLInstallStickerSend(void) {
-    if (SRLNativeSendSticker || !SRLStickerCore()) return;
+    if ((SRLNativeSendSticker && SRLNativeStickerMediaLoad) || !SRLStickerCore()) return;
     Class bundle = NSClassFromString(@"LSMediaURLInfoBundle");
-    if (![bundle instancesRespondToSelector:@selector(initWithMediaURL:fallbackURLPath:urlExpirationTimestampMs:)]) return;
+    if (![bundle instancesRespondToSelector:@selector(initWithMediaURL:fallbackURLPath:urlExpirationTimestampMs:)] ||
+        ![bundle instancesRespondToSelector:@selector(mediaURL)]) return;
+    SRLInstallCheckedMethod(objc_getClass("LSMediaManager"),
+        "loadMediaAsyncWithMediaURL:mediaID:mediaSpec:mediaLoadSource:loadFromCacheOnly:completion:",
+        "@132@0:8@16@24{MBUIMediaSpec={MediaSize=dd}id{CornerRadii=dddd}i{BlurConfig=Cf}}32@112B120@?124",
+        (IMP)SRLLoadStickerMedia, (void **)&SRLNativeStickerMediaLoad);
+    if (SRLNativeSendSticker) return;
     SRLInstallCheckedMethod(object_getClass(objc_getClass("MSGThreadMessageSendStickerHelper")),
         "sendMessageWithSticker:stickerRequiredInput:stickerOptionalInput:", "v40@0:8@16@24@32",
         (IMP)SRLSendSticker, (void **)&SRLNativeSendSticker);
@@ -2696,7 +2960,8 @@ static void SRLFavoriteSticker(const uint8_t *base, id mailbox, int32_t mailboxT
 
 @interface SRLLocalPins : UITableViewController <UIDocumentPickerDelegate, UIGestureRecognizerDelegate>
 @property(nonatomic, retain) NSObject *favoriteRequest;
-@property(nonatomic, assign) NSUInteger stickerRevision;
+// Written by the main queue, read between thumbnail decodes on the worker.
+@property(atomic, assign) NSUInteger stickerRevision;
 @property(nonatomic, retain) UIView *savedStickerRow;
 @property(nonatomic, retain) NSHashTable *stickerGrid;
 @property(nonatomic, assign) BOOL collectedBatch;
@@ -2712,9 +2977,6 @@ static void SRLFavoriteSticker(const uint8_t *base, id mailbox, int32_t mailboxT
     UIWindow *window = touch.window;
     UICollectionViewCell *cell = SRLStickerCellAtPoint(touch.view, [touch locationInView:window]);
     if (!cell) return NO;
-    UICollectionView *grid = SRLStickerCollection(cell);
-    // Leave ordinary taps to UIKit whenever the picker already handles selection.
-    if (grid.isEditing || grid.dragging || grid.decelerating || grid.allowsSelection) return NO;
     NSHashTable *target = [NSHashTable weakObjectsHashTable];
     [target addObject:cell];
     objc_setAssociatedObject(gesture, @selector(sendStickerTap:), target, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -2726,7 +2988,7 @@ static void SRLFavoriteSticker(const uint8_t *base, id mailbox, int32_t mailboxT
     CGPoint point = [tap locationInView:window];
     UICollectionViewCell *cell = SRLStickerCellAtPoint([window hitTest:point withEvent:nil], point);
     NSHashTable *target = objc_getAssociatedObject(tap, _cmd);
-    if (!cell || cell != target.anyObject || SRLStickerCollection(cell).allowsSelection) return;
+    if (!cell || cell != target.anyObject) return;
     SRLSelectSticker(cell);
 }
 
@@ -2800,7 +3062,8 @@ static void SRLFavoriteSticker(const uint8_t *base, id mailbox, int32_t mailboxT
         initWithImage:[UIImage systemImageNamed:@"paintpalette"] style:UIBarButtonItemStylePlain
         target:self action:@selector(showMessengerColors)] autorelease];
     palette.accessibilityLabel = @"Màu nhấn cục bộ";
-    self.navigationItem.rightBarButtonItems = @[done, palette];
+    UIBarButtonItem *performance = W00TPerformanceButton();
+    self.navigationItem.rightBarButtonItems = performance ? @[done, palette, performance] : @[done, palette];
     if (self.threadKey && ![[self.pins valueForKey:@"id"] containsObject:self.threadKey])
         self.navigationItem.leftBarButtonItem = [[[UIBarButtonItem alloc]
             initWithBarButtonSystemItem:UIBarButtonSystemItemAdd target:self action:@selector(addPin)] autorelease];
@@ -2841,13 +3104,19 @@ static void SRLFavoriteSticker(const uint8_t *base, id mailbox, int32_t mailboxT
     [self reloadSavedStickers];
 }
 
+- (void)viewDidDisappear:(BOOL)animated {
+    [super viewDidDisappear:animated];
+    if (self.isBeingDismissed || self.navigationController.isBeingDismissed) self.stickerRevision++;
+}
+
 - (void)reloadSavedStickers {
     NSUInteger revision = ++self.stickerRevision;
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSURL *directory = SRLStickerDirectory();
         NSArray *files = directory ? [[NSFileManager defaultManager] contentsOfDirectoryAtURL:directory
             includingPropertiesForKeys:@[NSURLContentModificationDateKey] options:NSDirectoryEnumerationSkipsHiddenFiles
             error:nil] : nil;
+        if (self.stickerRevision != revision) files = nil;
         files = [files sortedArrayUsingComparator:^NSComparisonResult(NSURL *a, NSURL *b) {
             NSDate *first = nil, *second = nil;
             [a getResourceValue:&first forKey:NSURLContentModificationDateKey error:nil];
@@ -2856,6 +3125,8 @@ static void SRLFavoriteSticker(const uint8_t *base, id mailbox, int32_t mailboxT
         }];
         NSMutableArray *items = [NSMutableArray array];
         for (NSURL *file in files) {
+            // Finish through the main queue even when the sheet was dismissed.
+            if (self.stickerRevision != revision) break;
             @autoreleasepool {
                 if (![file.pathExtension isEqualToString:@"png"]) continue;
                 UIImage *image = [UIImage imageWithContentsOfFile:file.path];
@@ -3037,7 +3308,7 @@ static void SRLShareSticker(UIViewController *host, UIImage *image) {
                 [batch collect:self.stickerImages];
                 objc_setAssociatedObject(grid, &SRLStickerBatchKey, batch, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 [self closePins];
-                [NSTimer scheduledTimerWithTimeInterval:0.8 repeats:YES block:^(NSTimer *timer) {
+                NSTimer *collector = [NSTimer scheduledTimerWithTimeInterval:0.8 repeats:YES block:^(NSTimer *timer) {
                     UIView *picker = batch.picker.anyObject;
                     if (!picker || objc_getAssociatedObject(picker, &SRLStickerBatchKey) != batch) {
                         [timer invalidate];
@@ -3060,6 +3331,7 @@ static void SRLShareSticker(UIViewController *host, UIImage *image) {
                     [batch collect:visible];
                     if (batch.artwork.count >= 150) [timer invalidate];
                 }];
+                collector.tolerance = 0.12;
             }]];
     }
     for (NSString *group in @[@"Yêu thích", @"Gần đây", @"Tự tạo"]) {
@@ -3155,7 +3427,7 @@ static void SRLShareSticker(UIViewController *host, UIImage *image) {
 
 - (void)savePins {
     [[NSUserDefaults standardUserDefaults] setObject:self.pins forKey:SRLPinsKey];
-    SRLPinsChanged();
+    SRLPinsChanged(self.pins.count);
     [self.tableView reloadData];
 }
 
@@ -3223,9 +3495,15 @@ static void SRLShareSticker(UIViewController *host, UIImage *image) {
 static void SRLUpdateInboxButton(UIViewController *host) {
     UIView *view = host.viewIfLoaded;
     if (!view) return;
-    NSUInteger count = [NSUserDefaults.standardUserDefaults arrayForKey:SRLPinsKey].count;
+    // Both local writers publish the count. Layout only needs the cached number.
+    if (SRLInboxPinCount == NSNotFound)
+        SRLInboxPinCount = [NSUserDefaults.standardUserDefaults arrayForKey:SRLPinsKey].count;
+    NSUInteger count = SRLInboxPinCount;
     UIButton *button = objc_getAssociatedObject(host, &SRLInboxButtonKey);
-    if (!count) { [button removeFromSuperview]; return; }
+    if (!count) {
+        if (button.superview) [button removeFromSuperview];
+        return;
+    }
     if (!button) {
         button = [UIButton buttonWithType:UIButtonTypeSystem];
         button.backgroundColor = UIColor.systemBlueColor;
@@ -3237,11 +3515,15 @@ static void SRLUpdateInboxButton(UIViewController *host) {
         objc_setAssociatedObject(host, &SRLInboxButtonKey, button, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     if (button.superview != view) [view addSubview:button];
-    NSString *title = [NSString stringWithFormat:@" %lu", (unsigned long)count];
-    if (![button.currentTitle isEqualToString:title]) [button setTitle:title forState:UIControlStateNormal];
+    if (button.tag != (NSInteger)count) {
+        button.tag = (NSInteger)count;
+        NSString *title = [NSString stringWithFormat:@" %lu", (unsigned long)count];
+        [button setTitle:title forState:UIControlStateNormal];
+    }
     CGRect safe = view.safeAreaLayoutGuide.layoutFrame;
     CGFloat width = MAX(64, button.intrinsicContentSize.width + 24);
-    button.frame = CGRectMake(CGRectGetMaxX(safe) - width - 14, CGRectGetMaxY(safe) - 60, width, 44);
+    CGRect frame = CGRectMake(CGRectGetMaxX(safe) - width - 14, CGRectGetMaxY(safe) - 60, width, 44);
+    if (!CGRectEqualToRect(button.frame, frame)) button.frame = frame;
 }
 
 static void SRLAttachLocalPicker(UIWindow *window) {
@@ -3250,6 +3532,7 @@ static void SRLAttachLocalPicker(UIWindow *window) {
         return;
     }
     if (!window || window.windowLevel != UIWindowLevelNormal || !window.rootViewController) return;
+    W00TInstallMessengerPerformance();
     SRLInstallStickerSend();
     SRLInstallMessengerAccent(window);
     if (objc_getAssociatedObject(window, &SRLPinGestureKey)) return;
@@ -3284,7 +3567,7 @@ static char SRLCaretRectKey, SRLCaretViewKey, SRLComposerBoundsKey, SRLLineLiftK
 static CGRect SRLCaretFrame(UITextView *input) {
     UITextRange *selection = input.selectedTextRange;
     if (!input.window || !input.isFirstResponder || !input.editable || input.secureTextEntry ||
-        !selection || !selection.empty || input.markedTextRange || UIAccessibilityIsReduceMotionEnabled())
+        !selection || !selection.empty || UIAccessibilityIsReduceMotionEnabled())
         return CGRectNull;
     CGRect rect = [input caretRectForPosition:selection.end];
     if (CGRectIsNull(rect) || CGRectIsInfinite(rect) || rect.size.height <= 0) return CGRectNull;
@@ -3304,6 +3587,15 @@ static void SRLFinishCaret(UITextView *input) {
 }
 
 static char SRLTypedTextKey, SRLGlyphViewsKey, SRLGlyphMaskKey;
+
+@interface SRLComposerGlyph : UIView {
+@public
+    NSUInteger textOffset;
+    NSUInteger activeAnimations;
+}
+@end
+@implementation SRLComposerGlyph
+@end
 
 static UIView *SRLFindGlyphCanvas(UIView *root, NSUInteger depth) {
     if (!depth) return nil;
@@ -3418,8 +3710,8 @@ static void SRLResetComposerEdit(UITextView *input) {
 
 // Telex may rewrite an earlier vowel, change only its combining marks, or
 // replace several code units with one. Work in UITextInput's UTF-16 offsets
-// but only draw complete composed characters from the committed string.
-static NSRange SRLComposerEditRange(NSString *before, NSString *text, NSUInteger caret) {
+// but only draw complete composed characters from the current string.
+static NSRange SRLComposerEditRange(NSString *before, NSString *text, NSUInteger caret, NSRange *replaced) {
     NSRange invalid = NSMakeRange(NSNotFound, 0);
     if (!before || caret > text.length) return invalid;
     NSUInteger tail = text.length - caret;
@@ -3448,7 +3740,23 @@ static NSRange SRLComposerEditRange(NSString *before, NSString *text, NSUInteger
     NSRange edit = NSMakeRange(start, end - start);
     if (edit.length > 16 || oldEnd - start > 16) return invalid;
     if (edit.length && !NSEqualRanges(edit, [text rangeOfComposedCharacterSequencesForRange:edit])) return invalid;
+    *replaced = NSMakeRange(start, oldEnd - start);
     return edit;
+}
+
+// A keyboard can replace one vowel with several UTF-16 units and append
+// the next letter in the same callback. Compare the whole first grapheme.
+static BOOL SRLIsVowelEdit(NSString *before, NSRange replaced, NSString *text, NSRange edit) {
+    if (!edit.length) return NO;
+    NSRange newPart = [text rangeOfComposedCharacterSequenceAtIndex:edit.location];
+    NSString *newVowel = [text substringWithRange:newPart];
+    NSString *base = [newVowel stringByFoldingWithOptions:NSDiacriticInsensitiveSearch locale:nil];
+    if (base.length != 1 || ![@"aeiouyAEIOUY" containsString:base]) return NO;
+    // Some IMEs keep the initial ô, ư or ă marked until the tone is entered.
+    if (!replaced.length) return NSEqualRanges(edit, newPart) && ![newVowel isEqualToString:base];
+    if (!NSEqualRanges(replaced, [before rangeOfComposedCharacterSequenceAtIndex:replaced.location])) return NO;
+    NSString *oldVowel = [before substringWithRange:replaced];
+    return [oldVowel compare:newVowel options:NSDiacriticInsensitiveSearch] == NSOrderedSame;
 }
 
 static CGRect SRLGlyphFrame(UITextView *input, NSRange range) {
@@ -3475,6 +3783,31 @@ static BOOL SRLGlyphOnCaretLine(CGRect rect, CGRect caret) {
         CGRectGetMidY(caret) <= CGRectGetMaxY(rect);
 }
 
+// A combining tone can shift the UTF-16 offsets of the unchanged suffix.
+// Only move the fixed mask cutouts, never the animated labels inside them.
+static void SRLRealignGlyphs(UITextView *input, NSString *text, NSRange replaced, NSRange edit, CGRect caret) {
+    NSMutableArray *views = objc_getAssociatedObject(input, &SRLGlyphViewsKey);
+    if (!views.count) return;
+    for (NSUInteger i = views.count; i > 0; --i) {
+        SRLComposerGlyph *cover = views[i - 1];
+        if (replaced.length && cover->textOffset >= NSMaxRange(replaced))
+            cover->textOffset = NSMaxRange(edit) + (cover->textOffset - NSMaxRange(replaced));
+        CGRect rect = CGRectNull;
+        if (cover->textOffset < text.length) {
+            NSRange range = [text rangeOfComposedCharacterSequenceAtIndex:cover->textOffset];
+            if (range.location == cover->textOffset) rect = SRLGlyphFrame(input, range);
+        }
+        if (!SRLGlyphOnCaretLine(rect, caret)) {
+            [cover removeFromSuperview];
+            [views removeObjectIdenticalTo:cover];
+            continue;
+        }
+        CGRect frame = [input convertRect:rect toView:cover.superview];
+        if (!CGRectEqualToRect(cover.frame, frame)) cover.frame = frame;
+    }
+    if (!SRLUpdateGlyphMask(input)) SRLClearGlyphs(input);
+}
+
 // When a word wraps, its earlier letters move too. Return in the middle of
 // a line instead moves the suffix after the caret. Bound both scans to one row.
 static NSRange SRLMovedLineRange(UITextView *input, NSString *text, CGRect caret, BOOL hardBreak) {
@@ -3490,9 +3823,46 @@ static NSRange SRLMovedLineRange(UITextView *input, NSString *text, CGRect caret
     return NSMakeRange(start, end - start);
 }
 
+static void SRLFinishGlyphAnimations(UITextView *input, NSArray *covers) {
+    NSMutableArray *views = objc_getAssociatedObject(input, &SRLGlyphViewsKey);
+    BOOL removed = NO;
+    for (SRLComposerGlyph *cover in covers) {
+        if (![views containsObject:cover]) continue;
+        --cover->activeAnimations;
+        if (cover->activeAnimations) continue;
+        [cover removeFromSuperview];
+        [views removeObjectIdenticalTo:cover];
+        removed = YES;
+    }
+    if (removed) SRLUpdateGlyphMask(input);
+}
+
+static void SRLSetGlyphText(UILabel *letter, NSAttributedString *glyph) {
+    letter.attributedText = glyph;
+    letter.textAlignment = NSTextAlignmentCenter;
+    letter.lineBreakMode = NSLineBreakByClipping;
+}
+
+// Fade just the new ink. The label's original rise and opacity animations
+// continue, and neither completion can unmask the letter before the other.
+static void SRLBlendVowel(UITextView *input, SRLComposerGlyph *cover, NSAttributedString *glyph) {
+    UILabel *letter = cover.subviews.firstObject;
+    CATransition *tone = [CATransition animation];
+    tone.type = kCATransitionFade;
+    tone.duration = 0.13;
+    tone.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+    ++cover->activeAnimations;
+    [CATransaction begin];
+    [CATransaction setCompletionBlock:^{ SRLFinishGlyphAnimations(input, @[cover]); }];
+    [letter.layer addAnimation:tone forKey:@"srl.vowel"];
+    SRLSetGlyphText(letter, glyph);
+    [CATransaction commit];
+}
+
 static void SRLRevealTypedGlyphs(UITextView *input, NSString *text, NSRange added, CGRect caret,
-                                 BOOL replacement, BOOL newLine) {
+                                 BOOL replacement, BOOL vowelRewrite, BOOL newLine) {
     NSMutableArray *covers = [NSMutableArray array];
+    NSMutableArray *views = objc_getAssociatedObject(input, &SRLGlyphViewsKey);
     [text enumerateSubstringsInRange:added options:NSStringEnumerationByComposedCharacterSequences
         usingBlock:^(NSString *part, NSRange range, __unused NSRange enclosing, __unused BOOL *stop) {
             if (![part stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet].length ||
@@ -3500,30 +3870,42 @@ static void SRLRevealTypedGlyphs(UITextView *input, NSString *text, NSRange adde
                 [input.textStorage attribute:NSAttachmentAttributeName atIndex:range.location effectiveRange:NULL]) return;
             CGRect rect = SRLGlyphFrame(input, range);
             if (!SRLGlyphOnCaretLine(rect, caret)) return;
-            UIView *cover = [[[UIView alloc] initWithFrame:rect] autorelease];
+            NSMutableAttributedString *glyph = [[[input.textStorage attributedSubstringFromRange:range] mutableCopy] autorelease];
+            [glyph removeAttribute:NSBackgroundColorAttributeName range:NSMakeRange(0, glyph.length)];
+            BOOL changedVowel = vowelRewrite && range.location == added.location;
+            if (changedVowel) {
+                for (SRLComposerGlyph *active in views) {
+                    if (active->textOffset != range.location) continue;
+                    SRLBlendVowel(input, active, glyph);
+                    return;
+                }
+            }
+            SRLComposerGlyph *cover = [[[SRLComposerGlyph alloc] initWithFrame:rect] autorelease];
+            cover->textOffset = range.location;
+            cover->activeAnimations = 1;
             cover.backgroundColor = UIColor.clearColor;
             cover.opaque = NO;
             cover.userInteractionEnabled = NO;
             cover.accessibilityElementsHidden = YES;
-            UILabel *letter = [[[UILabel alloc] initWithFrame:cover.bounds] autorelease];
+            // Leave room for stacked marks without widening the hole in the text mask.
+            CGFloat padding = ceil(rect.size.height * 0.25);
+            UILabel *letter = [[[UILabel alloc] initWithFrame:CGRectInset(cover.bounds, -padding, -padding)] autorelease];
+            letter.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
             letter.font = input.font;
             letter.textColor = input.textColor ?: UIColor.labelColor;
-            NSMutableAttributedString *glyph = [[[input.textStorage attributedSubstringFromRange:range] mutableCopy] autorelease];
-            [glyph removeAttribute:NSBackgroundColorAttributeName range:NSMakeRange(0, glyph.length)];
-            letter.attributedText = glyph;
+            SRLSetGlyphText(letter, glyph);
             letter.backgroundColor = UIColor.clearColor;
             letter.opaque = NO;
-            letter.lineBreakMode = NSLineBreakByClipping;
-            // Keep the base letter readable throughout repeated Telex updates.
-            letter.alpha = newLine ? 0.65 : (replacement ? 0.84 : 0);
-            CGFloat offset = newLine ? -MIN(10.0, rect.size.height * 0.48) : (replacement ? 1.5 : 5.0);
+            // A key typed alongside the tone still gets its full entrance.
+            BOOL replacingLetter = vowelRewrite ? changedVowel : replacement;
+            letter.alpha = newLine ? 0.65 : (replacingLetter ? 0.84 : 0);
+            CGFloat offset = newLine ? -MIN(10.0, rect.size.height * 0.48) : (replacingLetter ? 1.5 : 5.0);
             letter.transform = CGAffineTransformMakeTranslation(0, offset);
             [cover addSubview:letter];
             [input addSubview:cover];
             [covers addObject:cover];
         }];
     if (!covers.count) return;
-    NSMutableArray *views = objc_getAssociatedObject(input, &SRLGlyphViewsKey);
     if (!views) {
         views = [NSMutableArray array];
         objc_setAssociatedObject(input, &SRLGlyphViewsKey, views, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -3533,7 +3915,9 @@ static void SRLRevealTypedGlyphs(UITextView *input, NSString *text, NSRange adde
         SRLClearGlyphs(input);
         return;
     }
-    NSTimeInterval duration = newLine ? 0.18 : (replacement ? 0.115 : 0.20);
+    NSTimeInterval duration = replacement ? 0.115 : 0.20;
+    if (vowelRewrite) duration = 0.16;
+    if (newLine) duration = 0.18;
     [UIView animateWithDuration:duration delay:0 options:UIViewAnimationOptionCurveEaseOut |
         UIViewAnimationOptionAllowUserInteraction animations:^{
             for (UIView *cover in covers) {
@@ -3542,12 +3926,7 @@ static void SRLRevealTypedGlyphs(UITextView *input, NSString *text, NSRange adde
                 letter.transform = CGAffineTransformIdentity;
             }
         } completion:^(__unused BOOL finished) {
-            if (objc_getAssociatedObject(input, &SRLGlyphViewsKey) != views) return;
-            for (UIView *cover in covers) {
-                [cover removeFromSuperview];
-                [views removeObjectIdenticalTo:cover];
-            }
-            SRLUpdateGlyphMask(input);
+            SRLFinishGlyphAnimations(input, covers);
         }];
 }
 
@@ -3599,16 +3978,27 @@ static void SRLAnimateComposerEdit(UITextView *input, BOOL allowLayoutRetry) {
         SRLResetComposerEdit(input);
         return;
     }
-    if (input.markedTextRange) {
-        // Keep the last committed text and caret until the IME commits.
-        SRLStopComposerAnimations(input);
-        return;
-    }
-
     NSString *before = objc_getAssociatedObject(input, &SRLTypedTextKey);
     NSString *text = input.text ?: @"";
+    BOOL changed = before && ![before isEqualToString:text];
     NSValue *box = objc_getAssociatedObject(input, &SRLCaretRectKey);
     CGRect old = box ? box.CGRectValue : CGRectNull;
+    NSUInteger caret = changed ? input.selectedRange.location : NSNotFound;
+    NSRange edit = NSMakeRange(NSNotFound, 0);
+    NSRange replaced = NSMakeRange(NSNotFound, 0);
+    if (changed && !CGRectIsNull(old)) edit = SRLComposerEditRange(before, text, caret, &replaced);
+    BOOL marked = input.markedTextRange != nil;
+    BOOL vowelEdit = (marked || replaced.length) && SRLIsVowelEdit(before, replaced, text, edit);
+    BOOL vowelRewrite = vowelEdit && replaced.length;
+    // Telex can mark a vowel before committing the same spelling. Let an
+    // in-flight vowel follow the edit; leave other IME candidates to UIKit.
+    if (marked && (!vowelEdit || !input.selectedTextRange.empty)) {
+        if (changed) {
+            SRLFinishCaret(input);
+            if (replaced.length || NSMaxRange(edit) != text.length) SRLClearGlyphs(input);
+        }
+        return;
+    }
     CGRect target = SRLCaretFrame(input);
     // Messenger can resize the input one pass after Return. Keep the original
     // baseline until the new row is on screen, even if another key arrives.
@@ -3622,20 +4012,23 @@ static void SRLAnimateComposerEdit(UITextView *input, BOOL allowLayoutRetry) {
     }
     NSValue *bounds = objc_getAssociatedObject(input, &SRLComposerBoundsKey);
     BOOL layoutChanged = !bounds || !CGRectEqualToRect(bounds.CGRectValue, input.bounds);
-    BOOL changed = before && ![before isEqualToString:text];
-    NSUInteger caret = input.selectedRange.location;
-    NSRange edit = NSMakeRange(NSNotFound, 0);
-    if (changed && !CGRectIsNull(old) && !CGRectIsNull(target))
-        edit = SRLComposerEditRange(before, text, caret);
-    BOOL replacement = before.length + edit.length > text.length;
-
-    objc_setAssociatedObject(input, &SRLTypedTextKey, text, OBJC_ASSOCIATION_COPY_NONATOMIC);
-    objc_setAssociatedObject(input, &SRLComposerBoundsKey, [NSValue valueWithCGRect:input.bounds],
-                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    objc_setAssociatedObject(input, &SRLCaretRectKey, CGRectIsNull(target) ? nil : [NSValue valueWithCGRect:target],
-                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    if (!changed && !layoutChanged && CGRectEqualToRect(old, target)) return;
-    if (edit.location == NSNotFound || !text.length) {
+    BOOL caretChanged = !CGRectEqualToRect(old, target);
+    if (before && !changed && !layoutChanged && !caretChanged) return;
+    if (!before || changed)
+        objc_setAssociatedObject(input, &SRLTypedTextKey, text, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    if (layoutChanged)
+        objc_setAssociatedObject(input, &SRLComposerBoundsKey, [NSValue valueWithCGRect:input.bounds],
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (caretChanged)
+        objc_setAssociatedObject(input, &SRLCaretRectKey, CGRectIsNull(target) ? nil : [NSValue valueWithCGRect:target],
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    // Unmarking can change caret metrics without changing the letter again.
+    if (!changed && !CGRectIsNull(target)) {
+        SRLRealignGlyphs(input, text, replaced, edit, target);
+        if (caretChanged) SRLFinishCaret(input);
+        return;
+    }
+    if (edit.location == NSNotFound || !text.length || CGRectIsNull(target)) {
         SRLStopComposerAnimations(input);
         return;
     }
@@ -3644,8 +4037,11 @@ static void SRLAnimateComposerEdit(UITextView *input, BOOL allowLayoutRetry) {
                                                 options:0 range:edit].location != NSNotFound;
     BOOL lineChange = insertedBreak || fabs(old.origin.y - target.origin.y) > target.size.height * 0.5;
     SRLFinishLineLift(input);
-    if (lineChange || layoutChanged || replacement || NSMaxRange(edit) != text.length)
+    BOOL append = !replaced.length && NSMaxRange(edit) == text.length;
+    if (lineChange || (!append && !vowelRewrite))
         SRLClearGlyphs(input);
+    else if (vowelRewrite || layoutChanged)
+        SRLRealignGlyphs(input, text, replaced, edit, target);
 
     if (lineChange && edit.length) {
         BOOL emptyLine = caret > 0 && [NSCharacterSet.newlineCharacterSet characterIsMember:[text characterAtIndex:caret - 1]];
@@ -3664,27 +4060,15 @@ static void SRLAnimateComposerEdit(UITextView *input, BOOL allowLayoutRetry) {
             objc_setAssociatedObject(input, &SRLLineLiftKey, canvas.layer, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
     }
-    if (edit.length) SRLRevealTypedGlyphs(input, text, edit, target, replacement, lineChange);
+    if (edit.length) SRLRevealTypedGlyphs(input, text, edit, target, replaced.length > 0, vowelRewrite, lineChange);
     SRLAnimateComposerCaret(input, old, target, lineChange);
 }
 
 static char SRLComposerPendingKey;
 static void SRLQueueComposerEdit(UITextView *input) {
     if (![input isKindOfClass:UITextView.class] || input.secureTextEntry || !input.isFirstResponder) return;
-    // A keyboard can mark, replace and commit within one run-loop pass. Drop
-    // stale covers immediately, but diff once after the final layout.
-    if (input.markedTextRange) {
-        SRLStopComposerAnimations(input);
-    } else if (objc_getAssociatedObject(input, &SRLGlyphViewsKey)) {
-        NSString *before = objc_getAssociatedObject(input, &SRLTypedTextKey);
-        NSString *text = input.text ?: @"";
-        NSValue *bounds = objc_getAssociatedObject(input, &SRLComposerBoundsKey);
-        BOOL extendsGlyph = text.length > before.length &&
-            [text rangeOfComposedCharacterSequenceAtIndex:before.length].location < before.length;
-        if (!before || input.selectedRange.location != text.length || ![text hasPrefix:before] ||
-            extendsGlyph || !CGRectEqualToRect(bounds.CGRectValue, input.bounds))
-            SRLClearGlyphs(input);
-    }
+    // A keyboard can mark, replace and commit within one run-loop pass.
+    // Decide which covers to retire only after the final text and layout agree.
     if (objc_getAssociatedObject(input, &SRLComposerPendingKey)) return;
     objc_setAssociatedObject(input, &SRLComposerPendingKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -3716,6 +4100,7 @@ static void SRLInit(void) {
                 [NSBundle.mainBundle.executablePath.lastPathComponent isEqualToString:@"Messenger"] ||
                 objc_getClass("LSAppDelegate")) {
                 dispatch_async(dispatch_get_main_queue(), ^{
+                    W00TInstallMessengerPerformance();
                     for (NSNotificationName name in @[UIKeyboardWillShowNotification, UIKeyboardWillHideNotification,
                                                       UIKeyboardWillChangeFrameNotification]) {
                         [[NSNotificationCenter defaultCenter] addObserverForName:name object:nil
@@ -3748,9 +4133,9 @@ static void SRLInit(void) {
                     }
                 });
             }
-            SRLInstallHooksIfReady();
-            // Always register dyld image callback so lazy-loaded frameworks (e.g. Facebook's FBCameraFramework) get hooked on load.
             _dyld_register_func_for_add_image(SRLImageAddedCallback);
+            atomic_store(&gWatchNewImages, YES);
+            SRLInstallHooksIfReady();
         }
     }
 }
