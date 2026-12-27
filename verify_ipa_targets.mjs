@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 const LAYOUT_ONLY = process.argv.includes('--layout-only');
+const ANTI_ONLY = process.argv.includes('--anti-only');
 const posArgs = process.argv.slice(2).filter(a => !a.startsWith('--'));
 const MESSENGER_IPA = posArgs[0] || (
   fs.existsSync('c:\\Users\\w00t\\Downloads\\AyuGram Desktop\\Messenger-591-LEM-2.1.3.ipa')
@@ -337,10 +338,22 @@ const sharedChatMethods = [
 
 const sharedFXMethods = [
   ['-', 'FXAccessLibrary', 'fetch:completion:', 'v32@0:8@16@?24'],
+  ['-', 'FXAccessLibrary', 'fetch:', '{FXFetchRequestResult=@@}24@0:8@16'],
+  ['-', 'FXAccessLibrary', 'save:completion:', 'v32@0:8@16@?24'],
   ['-', 'FXAccessLibrary', 'remove:completion:', 'v32@0:8@16@?24'],
   ['-', 'FXFetchRequest', 'callerContext', '@16@0:8'],
+  ['-', 'FXFetchRequest', 'query', '@16@0:8'],
+  ['-', 'FXFetchRequest', 'logData', '@16@0:8'],
+  ['-', 'FXSaveRequest', 'query', '@16@0:8'],
+  ['-', 'FXSaveRequest', 'itemBuilder', '@?16@0:8'],
   ['-', 'FXRemoveRequest', 'logData', '@16@0:8'],
+  ['-', 'FXRemoveRequest', 'query', '@16@0:8'],
   ['-', 'FXAccessLibraryLogData', 'logLocation', '@16@0:8'],
+  ['-', 'FXAccountRequestQuery', 'targetUserID', '@16@0:8'],
+  ['-', 'FXAccountRequestQuery', 'credentialSource', 'q16@0:8'],
+  ['-', 'FXAccountKeychainQuery', 'accessGroup', '@16@0:8'],
+  ['-', 'FXDeviceKeychainQuery', 'accessGroup', '@16@0:8'],
+  ['-', 'FBKeychainMultiItemController', 'accessGroup', '@16@0:8'],
   ['-', 'FXAccountItem', 'initWithUserID:authToken:appSource:credentialSource:', '@48@0:8@16@24q32q40'],
   ['-', 'FXAccountItem', 'userID', '@16@0:8'],
   ['-', 'FXAccountItem', 'authToken', '@16@0:8'],
@@ -350,6 +363,12 @@ const sharedFXMethods = [
   ['-', 'FXAccountItem', 'savedSource', '@16@0:8'],
   ['-', 'FXAccountItem', 'setSavedSource:', 'v24@0:8@16'],
   ['-', 'FXAccountItem', 'joinGenericDataWithDict:', 'v24@0:8@16'],
+];
+
+const messengerEngineOnlyMethods = [
+  ['+', 'LSKeychainCommon', 'queryForAccessGroup:service:', '@32@0:8@16@24'],
+  ['+', 'LSKeychainCommon', 'readQueryForAccessGroup:service:', '@32@0:8@16@24'],
+  ['+', 'LSKeychainCommon', 'deleteItemWithAccessGroup:service:', 'i32@0:8@16@24'],
 ];
 
 const sharedLSEngineMethods = [
@@ -411,21 +430,42 @@ const messengerOnlyMethods = [
   ['-', 'LSAppDelegate', 'handleSwitchAccountForCAAWithMailbox:entryPoint:shouldRetainSession:parentVC:response:loginSource:', 'v60@0:8@16Q24B32@36@44@52'],
   ['-', 'LSAppDelegate', 'handleLogoutAndLaunchMSplitRegistrationWithMailbox:entryPoint:msplitCreatorNonce:', 'v40@0:8@16Q24@32'],
   ['-', 'LSAppDelegate', '_logOutDifferentActiveUserBeforeCAAPostLoginWithAuthData:completion:', 'v32@0:8@16@?24'],
+  ['-', 'LSAppDelegate', 'handleLoadAuthDataForSwitchAccountWithDeviceID:familyDeviceID:machineID:userID:completion:completionContext:', 'v60@0:8@16@24@32@40@?48i56'],
+  ['-', 'LSAppDelegate', 'handlePostLoginForSwitchAccountWithAuthData:userStorageKey:previousUserStorageKey:dismissLoadingToastBlock:backgroundAccountSwitchContext:', 'v56@0:8@16@24@32@?40@48'],
+  ['-', 'LSAppDelegate', 'stageUnifiedAccountSwitchContinuation:', 'B24@0:8@16'],
+  ['-', 'LSAppDelegate', 'postLoginFlowDidRequestToPresentApplicationWindow:didSwitchAccount:withCompletion:', 'v36@0:8@16B24@?28'],
+  ['-', 'LSAppDelegate', '_completeLogin:authDataContext:authData:didSwitchAccount:dependencies:withCompletion:', 'v60@0:8@16@24@32B40@44@?52'],
   ['-', 'LSAppDelegate', 'authStorage:willInvalidateAccessToken:', 'v32@0:8@16@24'],
   ['-', 'LSAppDelegate', 'authStorage:didInvalidateAccessToken:authStorageAccountType:', 'v40@0:8@16@24q32'],
   ['-', 'LSAppDelegate', 'presentLoginWindowWithReason:', 'v24@0:8@16'],
+  ['-', 'MSGSwitchAccountAuthenticator', 'authenticateViaSSOWithAuthData:authSession:loginSource:successBlock:failureBlock:', 'v56@0:8@16@24@32@?40@?48'],
+  ['-', 'MSGSwitchAccountAuthenticator', 'authenticateViaDBLWithAuthData:authSession:loginSource:userId:nonce:currentLoggedInUserId:successBlock:failureBlock:', 'v80@0:8@16@24@32q40@48@56@?64@?72'],
+  ['-', '_TtC37MSGSwitchAccountPrefetchAuthenticator37MSGSwitchAccountPrefetchAuthenticator', 'authenticateViaSSOWithAuthData:authSession:loginSource:successBlock:failureBlock:', 'v56@0:8@16@24@32@?40@?48'],
+  ['-', '_TtC37MSGSwitchAccountPrefetchAuthenticator37MSGSwitchAccountPrefetchAuthenticator', 'authenticateViaDBLWithAuthData:authSession:loginSource:userId:nonce:currentLoggedInUserId:successBlock:failureBlock:', 'v80@0:8@16@24@32q40@48@56@?64@?72'],
+  ['-', '_TtC36MSGSwitchAccountUnifiedAuthenticator36MSGSwitchAccountUnifiedAuthenticator', 'authenticateViaSSOWithAuthData:authSession:loginSource:successBlock:failureBlock:', 'v56@0:8@16@24@32@?40@?48'],
+  ['-', '_TtC36MSGSwitchAccountUnifiedAuthenticator36MSGSwitchAccountUnifiedAuthenticator', 'authenticateViaDBLWithAuthData:authSession:loginSource:userId:nonce:currentLoggedInUserId:successBlock:failureBlock:', 'v80@0:8@16@24@32q40@48@56@?64@?72'],
 ];
 
 const facebookSessionMethods = [
   ['-', 'FBCachedCredentialsPersister', 'initWithKeychainController:availability:', '@32@0:8@16Q24'],
+  ['-', 'FBAPISessionStore', 'initWithAppGroup:', '@24@0:8@16'],
   ['-', 'FBAPISessionStore', 'resetSessionStore', 'v16@0:8'],
+  ['-', 'FBAPISessionStore', 'reloadSessionStoreIfWasLocked', 'v16@0:8'],
+  ['-', 'FBAPISessionStore', 'sessionKeychainWasLocked', 'B16@0:8'],
+  ['-', 'FBAPISessionStore', 'loggedInUserFBID', '@16@0:8'],
+  ['-', 'FBAPISessionStore', 'accessToken', '@16@0:8'],
   ['-', 'FBAPISessionStore', 'completedLoginWithProfile:userStorageServerKey:httpCookies:actingViewerInfo:delegatePageViewerInfo:underlyingAccountUser:analyticsClaim:', 'v72@0:8@16@24@32@40@48@56@64'],
   ['-', 'FBAPISessionStore', 'completedSwitchProfileWithProfile:userStorageServerKey:httpCookies:actingViewerInfo:delegatePageViewerInfo:underlyingAccountUser:analyticsClaim:didLogin:', 'v76@0:8@16@24@32@40@48@56@64B72'],
   ['-', 'FBAPISessionLoginUUIDManager', 'doesLoginUUIDMatchUserDefaults:', 'B24@0:8@16'],
   ['-', 'FBAPISessionLoginUUIDManager', 'persistLoginUUIDToUserDefaults:', 'v24@0:8@16'],
   ['-', 'FBAPISessionLoginUUIDManager', 'clearLoginUUIDFromUserDefaults', 'v16@0:8'],
+  ['-', 'FBAPISessionLoggedInUserIDCache', 'deleteLoggedInUserIDFromCache', 'v16@0:8'],
+  ['-', 'FBAPISessionHTTPCookiesManager', 'deletePersistedHTTPCookies', 'v16@0:8'],
   ['-', 'FBLogoutViewController', 'initWithAccessToken:logoutReason:logoutSource:session:logoutSuccessfulBlock:', '@56@0:8@16@24Q32@40@?48'],
   ['-', 'FBLogoutViewController', 'initWithAccessToken:logoutReason:logoutSource:session:logoutSuccessfulBlock:targetProfileName:targetProfilePicUrl:', '@72@0:8@16@24Q32@40@?48@56@64'],
+  ['-', 'FBAppSessionLoginHelper', 'initWithAPISessionStore:rootWindow:application:delegate:', '@48@0:8@16@24@32@40'],
+  ['-', 'FBAppSessionLoginHelper', 'presentLoginUIFromRootWindow', 'v16@0:8'],
+  ['-', 'FBAppSessionLoginHelper', '_performLoginInBackground:', 'v20@0:8B16'],
   ['-', 'FBAppSessionLoginHelper', 'performSwitchUserWithContext:', 'v24@0:8@16'],
   ['-', 'FBAppSessionLoginHelper', 'queryUserSwitchWithContext:horizontalSwitchLoggingData:userSession:', 'v40@0:8@16@24@32'],
   ['-', 'FBAppSessionLoginHelper', 'loginUserWithProfileSwitchParameters:didReactivateCachedUserSession:', 'v28@0:8@16B24'],
@@ -446,16 +486,10 @@ const layoutFacebook591Methods = [
   ['-', 'FBMobileConfigContextObjcImpl', 'getBool:withDefault:', 'B28@0:8{mc_bool_param_t=Q}16B24'],
   ['-', 'FBMobileConfigContextObjcImpl', 'getBool:withOptions:', 'B32@0:8{mc_bool_param_t=Q}16@24'],
   ['-', 'FBMobileConfigContextObjcImpl', 'getBool:withOptions:withDefault:', 'B36@0:8{mc_bool_param_t=Q}16@24B32'],
-  ['-', 'FBMobileConfigContextObjcImpl', 'getDouble:', 'd24@0:8{mc_double_param_t=Q}16'],
-  ['-', 'FBMobileConfigContextObjcImpl', 'getDouble:withDefault:', 'd32@0:8{mc_double_param_t=Q}16d24'],
-  ['-', 'FBMobileConfigContextObjcImpl', 'getDouble:withOptions:', 'd32@0:8{mc_double_param_t=Q}16@24'],
-  ['-', 'FBMobileConfigContextObjcImpl', 'getDouble:withOptions:withDefault:', 'd40@0:8{mc_double_param_t=Q}16@24d32'],
   ['-', 'FBMobileConfigContextObjcImpl', 'getInt64:', 'q24@0:8{mc_long_param_t=Q}16'],
   ['-', 'FBMobileConfigContextObjcImpl', 'getInt64:withDefault:', 'q32@0:8{mc_long_param_t=Q}16q24'],
   ['-', 'FBMobileConfigContextObjcImpl', 'getInt64:withOptions:', 'q32@0:8{mc_long_param_t=Q}16@24'],
   ['-', 'FBMobileConfigContextObjcImpl', 'getInt64:withOptions:withDefault:', 'q40@0:8{mc_long_param_t=Q}16@24q32'],
-  ['+', '_TtC18FBProfileMediaSize29FBProfileMediaSizeStaticFuncs', 'profileMediaComponentSize:', 'd24@0:8@16'],
-  ['+', '_TtC18FBProfileMediaSize29FBProfileMediaSizeStaticFuncs', 'profileMediaComponentSizeCenterAligned', 'd16@0:8'],
   ['-', 'FBTabBarAndContentView', 'layoutSubviews', 'v16@0:8'],
   ['-', 'FBTabBarAndContentView', 'setIsTabBarFloating:animated:', 'v24@0:8B16B20'],
   ['-', 'FBTabBarAndContentView', 'isTabBarFloating', 'B16@0:8'],
@@ -471,23 +505,30 @@ const layoutFacebook591Methods = [
   ['-', 'FBFloatingTabBar', 'setUseAccentSelectionColor:', 'v20@0:8B16'],
   ['-', '_TtC22FBFloatingTabBarConfig22FBFloatingTabBarConfig', 'enableSearchTab', 'B16@0:8'],
   ['-', '_TtC22FBFloatingTabBarConfig22FBFloatingTabBarConfig', 'containerStyleRawValue', 'q16@0:8'],
-  ['-', 'CKBloksView', 'layoutSubviews', 'v16@0:8'],
-  ['-', 'CKBloksView', 'didMoveToWindow', 'v16@0:8'],
-  ['-', 'FBProfileViewController', 'viewDidLayoutSubviews', 'v16@0:8'],
   ['-', 'FBProfileViewController', 'viewDidAppear:', 'v20@0:8B16'],
-  ['-', 'FBComponentCollectionViewFlowLayoutDelegate', 'collectionView:layout:sizeForItemAtIndexPath:', '{CGSize=dd}40@0:8@16@24@32'],
-  ['-', 'FBComponentCollectionViewDataSource', 'collectionView:layout:sizeForItemAtIndexPath:', '{CGSize=dd}40@0:8@16@24@32'],
-  ['-', 'CKCollectionComponentDataSource', 'collectionView:layout:sizeForItemAtIndexPath:', '{CGSize=dd}40@0:8@16@24@32'],
+  ['+', 'FBProfileDataFetchQueryBuilder', 'initInfoPtr', 'r^{FBGraphQLQueryCodegenInitInfo}16@0:8'],
+  ['+', 'FBProfileTabHomeQueryBuilder', 'initInfoPtr', 'r^{FBGraphQLQueryCodegenInitInfo}16@0:8'],
+  ['+', 'FBGraphQLQueryBuilder', 'resolveInstanceMethod:', 'B24@0:8:16'],
+  ['-', 'FBGraphQLQueryBuilder', 'setParameterValue:atIndex:', 'v32@0:8@16Q24'],
+];
+
+const profileOptions = [
+  ['FBProfileDataFetchQueryBuilder', 'setUseBloksComponents:'],
+  ['FBProfileDataFetchQueryBuilder', 'setEnableBloksCoverArea:'],
+  ['FBProfileDataFetchQueryBuilder', 'setEnableBloksProfilePeopleSummary:'],
+  ['FBProfileTabHomeQueryBuilder', 'setUseBloksComponents:'],
 ];
 
 const layoutFacebook591Ivars = [
-  ['FBRichTextView', '_attributedString', '@"NSAttributedString"'],
-  ['FBRichTextKitView', 'attributedString', '@"NSAttributedString"'],
-  ['CKBloksView', '_contentView', '@"UIView"'],
-  ['BKBloksFlexboxView', '_backgroundLayer', '@"CALayer<FBDarkModeAwareObject>"'],
-  ['FBProfileViewController', '_headerViewController', '@"UIViewController"'],
-  ['FBProfileViewController', '_headerHeightConstraint', '@"NSLayoutConstraint"'],
   ['FBTabBarAndContentView', '_tabBar', '@"UIView<FBTabBarDecorating>"'],
+];
+
+const layoutConfigExports = [
+  ['_fbios_liquid_glass_sessionless', [[0x0041, [0, 1]]]],
+  ['_fbios_navigation_floating_tab_bar', [
+    [0x0101, [0, 2, 8, 0x16, 0x82, 0x83, 0x84, 0x85, 0x86, 0x89, 0x90, 0x94, 0xa5, 0xa6, 0xa7, 0xb7, 0xbc]],
+    [0x0102, [0xbb]],
+  ]],
 ];
 
 function checkIvars(label, classMap, ivarSpecs) {
@@ -524,7 +565,7 @@ try {
 
   checkIvars('Messenger/LightSpeedCore', core.classes, sharedChatIvars);
   const msgrCoreSpecs = [...sharedChatMethods, ...sharedFXMethods, ...sharedAuthUtilsMethods, ...messengerOnlyMethods];
-  const msgrEngineSpecs = [...sharedLSEngineMethods, ...sharedFBKeychainMethods];
+  const msgrEngineSpecs = [...sharedLSEngineMethods, ...sharedFBKeychainMethods, ...messengerEngineOnlyMethods];
   checkMethods('Messenger/LightSpeedCore', core.classes, msgrCoreSpecs, verifiedSels);
   checkMethods('Messenger/LightSpeedEngine', engine.classes, msgrEngineSpecs, verifiedSels);
   totalMethodChecks += msgrCoreSpecs.length + msgrEngineSpecs.length;
@@ -570,8 +611,9 @@ try {
 }
 
 // 3) Verify W00TLayout.m against Facebook-PV.ipa (591.0.0.56.71) or extracted FBSharedFramework binary
-assert.ok(fs.existsSync(FACEBOOK_PV_IPA), `Missing Facebook-PV IPA or FBSharedFramework binary: ${FACEBOOK_PV_IPA}`);
 let layoutHookCount = 0;
+if (!ANTI_ONLY) {
+assert.ok(fs.existsSync(FACEBOOK_PV_IPA), `Missing Facebook-PV IPA or FBSharedFramework binary: ${FACEBOOK_PV_IPA}`);
 {
   const isRawBin = !FACEBOOK_PV_IPA.toLowerCase().endsWith('.ipa');
   const fbpv = isRawBin
@@ -589,36 +631,28 @@ let layoutHookCount = 0;
       assert.ok(c, `[Facebook-PV/FBSharedFramework] Class ${cls} missing`);
       assert.equal(c.ivars.get(ivar), expectedType, `[Facebook-PV/FBSharedFramework] Ivar ${cls}.${ivar} type mismatch`);
     }
-    for (const requiredClass of [
-      'FBTabBarFloatableContainerView',
-      'FBNetworkImageView',
-      'FBWebImageView',
-      'BKBloksFlexboxCornerShapeView',
-    ]) {
-      assert.ok(pvShared.classes.has(requiredClass), `Facebook-PV missing ${requiredClass}`);
-    }
     assert.ok(pvShared.exports.has('_METAOverrideLiquidGlassSetEnabled'), 'Facebook-PV missing _METAOverrideLiquidGlassSetEnabled');
 
-    const expectedExports = [
-      ['_ios_profile_first_impression_2026', 0x084an, [[0, 0x084a0000n], [1, 0x084a0002n], [2, 0x084a0004n], [3, 0x084a0005n], [4, 0x084a0008n]]],
-      ['_ios_profile_redesign_h1_2025', 0x02ean, [[3, 0x02ea0006n], [4, 0x02ea0008n]]],
-      ['_ios_profile_new_cover_photo_edit_2026', 0x08f6n, [[0, 0x08f60000n]]],
-      ['_fb_ios_profile_bug_fixes_2026', 0x07e4n, [[1, 0x07e40001n], [9, 0x07e40013n]]],
-      ['_ios_profile_highlights_tray_refresh_26_h1', 0x0915n, [[0, 0x09150000n], [1, 0x09150001n], [2, 0x09150002n]]],
-      ['_ios_profile_canvas', 0x0940n, [[0, 0x09400000n], [2, 0x09400002n], [3, 0x09400003n], [5, 0x09400005n], [6, 0x09400007n]]],
-      ['_fbios_liquid_glass_sessionless', 0x0b9cn, [[0, 0x0b9c0000n], [1, 0x0b9c0001n]]],
-      ['_fbios_navigation_floating_tab_bar', 0x02bcn, [[0, 0x02bc0000n], [57, 0x02bc0090n], [59, 0x02bc0094n]]],
-    ];
-    for (const [sym, cfgId, checks] of expectedExports) {
+    // The group ID and array positions differ between Facebook 588 and 591.
+    // Match parameter IDs and types within the group used by the installed build.
+    for (const [sym, groups] of layoutConfigExports) {
       const vm = pvShared.exports.get(sym);
       assert.ok(vm, `Facebook-PV FBSharedFramework missing export ${sym}`);
       const fo = pvShared.vmToOff(vm);
       assert.ok(fo >= 0, `Invalid file offset for export ${sym}`);
-      const q0 = pvShared.buf.readBigUInt64LE(fo);
-      assert.equal((q0 >> 32n) & 0xfffn, cfgId, `Config ID mismatch for ${sym}`);
-      for (const [idx, expectedKey28] of checks) {
-        const qi = pvShared.buf.readBigUInt64LE(fo + idx * 8);
-        assert.equal((qi >> 16n) & 0x0fffffffn, expectedKey28, `MC key mismatch for ${sym}[${idx}]`);
+      const first = pvShared.buf.readBigUInt64LE(fo);
+      const cfgId = (first >> 32n) & 0xfffn;
+      assert.ok(cfgId && ((first >> 16n) & 0xffffn) === 0n, `Invalid first key for ${sym}`);
+      const params = new Map();
+      for (let off = fo; off + 8 <= pvShared.buf.length; off += 8) {
+        const spec = pvShared.buf.readBigUInt64LE(off);
+        if (((spec >> 32n) & 0xfffn) !== cfgId) break;
+        params.set(Number((spec >> 16n) & 0xffffn), Number((spec >> 48n) & 0xfffn));
+      }
+      for (const [unitType, ids] of groups) {
+        for (const id of ids) {
+          assert.equal(params.get(id), unitType, `Missing or mistyped parameter ${id} in ${sym}`);
+        }
       }
       assert.ok(layoutSrc.includes(`"${sym.slice(1)}"`), `W00TLayout.m missing dlsym("${sym.slice(1)}")`);
     }
@@ -628,39 +662,47 @@ let layoutHookCount = 0;
       layoutHookCount++;
       assert.ok(verifiedSels.has(lm[1]), `Hooked selector "${lm[1]}" in W00TLayout.m not verified`);
     }
-    const sizeHookRe = /replaceMethodChecked\(NSClassFromString\(@"([^"]+)"\),\s*sizeSel,\s*sizeEnc/g;
-    while (sizeHookRe.exec(layoutSrc) !== null) {
-      layoutHookCount++;
-      assert.ok(verifiedSels.has('collectionView:layout:sizeForItemAtIndexPath:'), 'sizeForItemAtIndexPath: not verified');
+    // Generated setters have selector references but acquire their IMP and type at runtime.
+    const optionRe = /\{\s*"(FBProfile\w+QueryBuilder)",\s*"(set\w+:)"/g;
+    const options = [...layoutSrc.matchAll(optionRe)].map(([, cls, sel]) => [cls, sel]);
+    assert.deepEqual(options, profileOptions, 'Unexpected profile query options in W00TLayout.m');
+    for (const [cls, sel] of options) {
+      assert.ok(pvShared.latin1.includes(`\0${sel}\0`), `Facebook-PV missing selector for ${cls}.${sel}`);
     }
-    // 12 MobileConfig getters, 5 profile methods, 3 cell size callbacks and 4 tab bar methods.
-    assert.equal(layoutHookCount, 24, `Expected 24 hooks in W00TLayout.m, found ${layoutHookCount}`);
+    // Eight MobileConfig getters, one diagnostics gesture, four tab bar methods, four profile options.
+    layoutHookCount += options.length;
+    assert.equal(layoutHookCount, 17, `Expected 17 hooks in W00TLayout.m, found ${layoutHookCount}`);
   } finally {
     if (fbpv.tmpDir) fs.rmSync(fbpv.tmpDir, { recursive: true, force: true });
   }
+}
 }
 
 // 4) Assert every hooked selector across BOTH Tweak.m and w00tanti.m is accounted for
 if (LAYOUT_ONLY) {
   console.log(
-    `PASS: Verified ${totalMethodChecks} ObjC method/ABI checks, ${layoutFacebook591Ivars.length} ivars, 8 MC export structs (24 keys), and ${layoutHookCount} W00TLayout hooks against ${path.basename(FACEBOOK_PV_IPA)}`
+    `PASS: Verified ${totalMethodChecks} ObjC method/ABI checks, ${layoutFacebook591Ivars.length} layout ivar, ${layoutConfigExports.length} MC export structs, and ${layoutHookCount} W00TLayout hooks against ${path.basename(FACEBOOK_PV_IPA)}`
   );
   process.exit(0);
 }
 const foundationSels = new Set([
   'postNotification:',
   'postNotificationName:object:userInfo:',
+  'initWithSuiteName:',
   'objectForKey:',
   'setObject:forKey:',
   'removeObjectForKey:',
+  'containerURLForSecurityApplicationGroupIdentifier:',
 ]);
 const hookRe = /SRLReplace(?:Class)?Method\([^,]+,\s*"([^"]+)"/g;
 let m;
 let tweakHookCount = 0;
 let antiHookCount = 0;
-while ((m = hookRe.exec(tweakSrc)) !== null) {
-  tweakHookCount++;
-  assert.ok(verifiedSels.has(m[1]), `Hooked selector "${m[1]}" in Tweak.m is not in verified method specs`);
+if (!ANTI_ONLY) {
+  while ((m = hookRe.exec(tweakSrc)) !== null) {
+    tweakHookCount++;
+    assert.ok(verifiedSels.has(m[1]), `Hooked selector "${m[1]}" in Tweak.m is not in verified method specs`);
+  }
 }
 while ((m = hookRe.exec(antiSrc)) !== null) {
   antiHookCount++;
@@ -669,9 +711,17 @@ while ((m = hookRe.exec(antiSrc)) !== null) {
     `Hooked selector "${m[1]}" in w00tanti.m is not in verified method specs`
   );
 }
-assert.ok(tweakHookCount >= 25, `Expected >= 25 chat/UI hooks in Tweak.m, found ${tweakHookCount}`);
-assert.ok(antiHookCount >= 58, `Expected >= 58 anti-kick hooks in w00tanti.m, found ${antiHookCount}`);
+if (!ANTI_ONLY) {
+  assert.ok(tweakHookCount >= 25, `Expected >= 25 chat/UI hooks in Tweak.m, found ${tweakHookCount}`);
+}
+assert.ok(antiHookCount >= 64, `Expected >= 64 anti-kick hooks in w00tanti.m, found ${antiHookCount}`);
 
-console.log(
-  `PASS: Verified ${sharedChatIvars.length}x2 ivars, ${totalMethodChecks} ObjC method/ABI checks, 3 notification names, 6 MC export structs, ${tweakHookCount} W00TW34K hooks + ${antiHookCount} w00tanti hooks + ${layoutHookCount} W00TLayout hooks across ${path.basename(MESSENGER_IPA)}, ${path.basename(FACEBOOK_IPA)} & ${path.basename(FACEBOOK_PV_IPA)}`
-);
+if (ANTI_ONLY) {
+  console.log(
+    `PASS: Verified ${sharedChatIvars.length}x2 ivars, ${totalMethodChecks} ObjC method/ABI checks, 3 notification names, ${antiHookCount} w00tanti hooks across ${path.basename(MESSENGER_IPA)} & ${path.basename(FACEBOOK_IPA)}`
+  );
+} else {
+  console.log(
+    `PASS: Verified ${sharedChatIvars.length}x2 ivars, ${totalMethodChecks} ObjC method/ABI checks, 3 notification names, ${layoutConfigExports.length} MC export structs, ${tweakHookCount} W00TW34K hooks + ${antiHookCount} w00tanti hooks + ${layoutHookCount} W00TLayout hooks across ${path.basename(MESSENGER_IPA)}, ${path.basename(FACEBOOK_IPA)} & ${path.basename(FACEBOOK_PV_IPA)}`
+  );
+}
