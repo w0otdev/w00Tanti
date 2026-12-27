@@ -5,11 +5,14 @@
 #import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
 #import <Security/Security.h>
+#import <dlfcn.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <mach-o/dyld.h>
 #import <os/lock.h>
+#import <os/log.h>
 #import <stdint.h>
+#import <sys/stat.h>
 
 #if __has_feature(objc_arc)
 #error "Compile w00tanti.m with -fno-objc-arc so block copies and keychain forwarding preserve exact retain ownership."
@@ -17,6 +20,7 @@
 
 // Original IMP typedefs.
 typedef void (*VoidNoArgIMP)(id, SEL);
+typedef void (*VoidBoolIMP)(id, SEL, BOOL);
 typedef id (*NoArgObjIMP)(id, SEL);
 typedef void (*VoidObjIMP)(id, SEL, id);
 typedef id (*ObjObjIMP)(id, SEL, id);
@@ -24,6 +28,9 @@ typedef void (*VoidObjBoolIMP)(id, SEL, id, BOOL);
 typedef void (*VoidObjObjIMP)(id, SEL, id, id);
 typedef void (*VoidObjObjObjIMP)(id, SEL, id, id, id);
 typedef void (*ListDidUpdateIMP)(id, SEL, id, id, id);
+typedef OSStatus (*DeleteAGServiceIMP)(id, SEL, id, id);
+typedef CFTypeRef (*SRLSecTaskCreateFromSelfFn)(CFAllocatorRef);
+typedef CFTypeRef (*SRLSecTaskCopyValueForEntitlementFn)(CFTypeRef, CFStringRef, CFErrorRef *);
 
 typedef void (*HandleLogOutIMP)(id, SEL, id, NSUInteger, BOOL, BOOL, id);
 typedef void (*HandleSwitchCAAIMP)(id, SEL, id, NSUInteger, BOOL, id, id, id);
@@ -41,6 +48,7 @@ typedef id (*ObjObjObjIMP)(id, SEL, id, id);
 
 typedef id (*InitFBLogoutVC5IMP)(id, SEL, id, id, NSUInteger, id, id);
 typedef id (*InitFBLogoutVC7IMP)(id, SEL, id, id, NSUInteger, id, id, id, id);
+typedef id (*InitFBLoginHelperIMP)(id, SEL, id, id, id, id);
 typedef void (*FBCompletedLoginIMP)(id, SEL, id, id, id, id, id, id, id);
 typedef void (*FBCompletedSwitchIMP)(id, SEL, id, id, id, id, id, id, id, BOOL);
 typedef void (*FBLoginMetaAccountIMP)(id, SEL, id, id, id, id, id, BOOL);
@@ -90,6 +98,7 @@ static BoolErrIMP gOrigLSRemoveItemSync = NULL;
 static KeychainQueueCallbacksIMP gOrigLSRemoveItemAsync = NULL;
 static NoArgObjIMP gOrigLSMultiAccessGroup = NULL;
 static KeychainQueueCallbacksIMP gOrigLSMultiLoadItemsAsync = NULL;
+static DeleteAGServiceIMP gOrigLSKCDeleteItemAGService = NULL;
 static ObjObjObjIMP gOrigLSAuthSettingsRead = NULL;
 static VoidObjObjIMP gOrigLSAuthSettingsWrite = NULL;
 
@@ -109,14 +118,19 @@ static KeychainQueueCallbacksIMP gOrigFBRemoveItemAsync = NULL;
 // Facebook Session / Logout / UUID originals.
 static VoidObjIMP gOrigFBHandleInvalidToken = NULL;
 static InitPersisterIMP gOrigFBInitPersister = NULL;
+static ObjObjIMP gOrigFBInitSessionStoreAppGroup = NULL;
 static VoidNoArgIMP gOrigFBResetSessionStore = NULL;
 static FBCompletedLoginIMP gOrigFBCompletedLogin = NULL;
 static FBCompletedSwitchIMP gOrigFBCompletedSwitch = NULL;
 static BoolObjIMP gOrigFBDoesUUIDMatch = NULL;
 static VoidObjIMP gOrigFBPersistUUID = NULL;
 static VoidNoArgIMP gOrigFBClearUUID = NULL;
+static VoidNoArgIMP gOrigFBDeleteLoggedInUIDCache = NULL;
+static VoidNoArgIMP gOrigFBDeletePersistedCookies = NULL;
 static InitFBLogoutVC5IMP gOrigFBLogoutVC5 = NULL;
 static InitFBLogoutVC7IMP gOrigFBLogoutVC7 = NULL;
+static InitFBLoginHelperIMP gOrigFBInitLoginHelperStore = NULL;
+static VoidNoArgIMP gOrigFBPresentLoginUI = NULL;
 static VoidObjIMP gOrigFBPerformSwitchUser = NULL;
 static ListDidUpdateIMP gOrigFBQueryUserSwitch = NULL;
 static VoidObjBoolIMP gOrigFBLoginProfileSwitch = NULL;
@@ -149,15 +163,22 @@ static NSString * const kSRLFXAuthCallerCtx       = @"msgr_growth_access_FX_acce
 static NSString * const kSRLNotifInvalidToken     = @"MCINetworkAccessTokenInvalidNotification";
 static NSString * const kSRLNotifInvalidMQTT      = @"MCINetworkMQTTInvalidSessionNotification";
 static NSString * const kSRLNotifFBInvalidTok     = @"FBInvalidAccessTokenErrorNotification";
+static NSString * const kSRLNotifProtectedDataAv  = @"UIApplicationProtectedDataDidBecomeAvailable";
 
+static BOOL gIsAppExtension = NO;
 static os_unfair_lock gLogoutLock = OS_UNFAIR_LOCK_INIT;
-// shortcut: explicit logout (20s) and account switch (25s) use timed suppression windows with a local dual-path sandbox plist vault, upgrade to exact logout/switch completion hooks if slow networks exceed the window.
+// shortcut: explicit logout (45s) and account switch (60s) are timed windows; they close early once a
+// different account's primary session is saved (or FB reports login/switch completion). Upgrade to exact
+// Messenger switch-completion hooks if very slow networks still exceed the window.
 static CFAbsoluteTime gExplicitLogoutUntil = 0.0;
 static CFAbsoluteTime gAccountSwitchUntil = 0.0;
+static NSArray *gWindowFromUIDs = nil; // Accounts active when the current logout/switch window opened.
 static NSString *gAuthoritativeLSLoginUUID = nil;
 static NSString *gAuthoritativeFBLoginUUID = nil;
 static NSUserDefaults *gObservedLSDefaults = nil;
 static NSUserDefaults *gObservedFBDefaults = nil;
+static NSHashTable *gWeakFBSessionStores = nil;
+static const char kSRLAssocAPISessionStoreKey = 0;
 static __thread BOOL tInUDHook = NO;
 
 static dispatch_queue_t SRLVaultQueue(void) {
@@ -170,6 +191,126 @@ static dispatch_queue_t SRLVaultQueue(void) {
 }
 
 static NSMutableDictionary *gVaultCache = nil;
+static BOOL gVaultDiskWasLocked = NO;
+static BOOL gVaultUpgradedProtection = NO;
+static BOOL gVaultDirty = NO;
+static BOOL gVaultFlushScheduled = NO;
+
+#pragma mark - Diagnostics (os_log subsystem com.w00t.anti + Documents/w00tanti.log)
+
+static const unsigned long long kSRLLogMaxBytes = 512 * 1024;
+
+static os_log_t SRLOSLog(void) {
+    static os_log_t log = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        log = os_log_create("com.w00t.anti", "shield");
+    });
+    return log;
+}
+
+static dispatch_queue_t SRLLogQueue(void) {
+    static dispatch_queue_t q = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+        q = dispatch_queue_create("com.w00t.anti.log", attr);
+    });
+    return q;
+}
+
+// Log writer state; only touched on SRLLogQueue().
+static NSMutableData *gLogBuf = nil;
+static NSFileHandle *gLogFH = nil;
+static unsigned long long gLogSize = 0;
+static BOOL gLogFlushScheduled = NO;
+
+// Must be called on SRLLogQueue(). One append per batch; never throws into the host app.
+static void SRLFlushLogLocked(void) {
+    gLogFlushScheduled = NO;
+    if ([gLogBuf length] == 0) return;
+    static NSString *path = nil;
+    if (!path) {
+        NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+        if ([docs length] == 0) return;
+        path = [[docs stringByAppendingPathComponent:@"w00tanti.log"] retain];
+    }
+    @try {
+        NSFileManager *fm = [NSFileManager defaultManager];
+        if (gLogFH && gLogSize + [gLogBuf length] > kSRLLogMaxBytes) {
+            [gLogFH closeFile];
+            [gLogFH release];
+            gLogFH = nil;
+            NSString *old = [path stringByAppendingString:@".old"];
+            [fm removeItemAtPath:old error:NULL];
+            [fm moveItemAtPath:path toPath:old error:NULL];
+        }
+        if (!gLogFH) {
+            if (![fm fileExistsAtPath:path]) {
+                // Class D so BFU-reboot prewarm launches can still log.
+                [fm createFileAtPath:path contents:nil attributes:@{NSFileProtectionKey: NSFileProtectionNone}];
+            }
+            gLogFH = [[NSFileHandle fileHandleForWritingAtPath:path] retain];
+            gLogSize = [gLogFH seekToEndOfFile];
+        }
+        [gLogFH writeData:gLogBuf];
+        gLogSize += [gLogBuf length];
+    } @catch (NSException *e) {
+        (void)e;
+        [gLogFH release];
+        gLogFH = nil;
+    }
+    [gLogBuf setLength:0];
+}
+
+// Must be called on SRLLogQueue(). Buffers lines and writes them in batches (every 2s or 16KB).
+static void SRLAppendLogLine(CFAbsoluteTime when, NSString *msg) {
+    static NSDateFormatter *fmt = nil;
+    if (!fmt) {
+        fmt = [[NSDateFormatter alloc] init];
+        [fmt setLocale:[[[NSLocale alloc] initWithLocaleIdentifier:@"en_US_POSIX"] autorelease]];
+        [fmt setDateFormat:@"yyyy-MM-dd HH:mm:ss.SSS"];
+        gLogBuf = [[NSMutableData alloc] initWithCapacity:16 * 1024];
+    }
+    NSString *stamp = [fmt stringFromDate:[NSDate dateWithTimeIntervalSinceReferenceDate:when]];
+    NSString *line = [NSString stringWithFormat:@"%@ [%d] %@\n", stamp, (int)getpid(), msg];
+    [gLogBuf appendData:[line dataUsingEncoding:NSUTF8StringEncoding]];
+    if ([gLogBuf length] >= 16 * 1024) {
+        SRLFlushLogLocked();
+    } else if (!gLogFlushScheduled) {
+        gLogFlushScheduled = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), SRLLogQueue(), ^{
+            @autoreleasepool {
+                SRLFlushLogLocked();
+            }
+        });
+    }
+}
+
+static void SRLLogEmit(CFAbsoluteTime when, NSString *format, ...) NS_FORMAT_FUNCTION(2, 3);
+static void SRLLogEmit(CFAbsoluteTime when, NSString *format, ...) {
+    va_list args;
+    va_start(args, format);
+    NSString *msg = [[NSString alloc] initWithFormat:format arguments:args];
+    va_end(args);
+    os_log(SRLOSLog(), "%{public}@", msg);
+    dispatch_async(SRLLogQueue(), ^{
+        @autoreleasepool {
+            SRLAppendLogLine(when, msg);
+        }
+    });
+    [msg release];
+}
+
+// Per call site: at most one line per second, and nothing is formatted or allocated while throttled.
+#define SRLLog(...) do { \
+    static CFAbsoluteTime srlLogLast_ = 0; \
+    CFAbsoluteTime srlLogNow_ = CFAbsoluteTimeGetCurrent(); \
+    if (srlLogNow_ - srlLogLast_ >= 1.0) { \
+        srlLogLast_ = srlLogNow_; \
+        SRLLogEmit(srlLogNow_, __VA_ARGS__); \
+    } \
+} while (0)
 
 static BOOL SRLIsExplicitLogoutActive(void) {
     os_unfair_lock_lock(&gLogoutLock);
@@ -249,14 +390,43 @@ static void SRLCancelExplicitLogout(void) {
     os_unfair_lock_unlock(&gLogoutLock);
 }
 
-static void SRLBeginAccountSwitch(void) {
+static NSString *SRLVaultCopyActiveUID(BOOL isFB);
+
+// Remember which account(s) the window started from, so re-saving that same account mid-switch/logout
+// does not close the window early. Only the first Begin* of a window records it.
+static void SRLRememberWindowFromUIDsIfIdle(void) {
+    if (SRLIsSessionTeardownAllowed()) return;
+    NSMutableArray *uids = [NSMutableArray arrayWithCapacity:2];
+    NSString *ls = SRLVaultCopyActiveUID(NO);
+    NSString *fb = SRLVaultCopyActiveUID(YES);
+    if (ls) [uids addObject:ls];
+    if (fb) [uids addObject:fb];
+    NSArray *copyVal = [uids copy];
     os_unfair_lock_lock(&gLogoutLock);
-    gAccountSwitchUntil = CFAbsoluteTimeGetCurrent() + 25.0;
+    NSArray *old = gWindowFromUIDs;
+    gWindowFromUIDs = copyVal;
+    os_unfair_lock_unlock(&gLogoutLock);
+    [old release];
+}
+
+static void SRLBeginAccountSwitch(void) {
+    SRLRememberWindowFromUIDsIfIdle();
+    os_unfair_lock_lock(&gLogoutLock);
+    gAccountSwitchUntil = CFAbsoluteTimeGetCurrent() + 60.0;
     gExplicitLogoutUntil = 0.0;
     os_unfair_lock_unlock(&gLogoutLock);
     // Do NOT clear the vault on account switch so kill-app mid/post-switch and saved encryption keys survive.
+    SRLLog(@"account switch window opened (60s)");
     SRLSetAuthoritativeLoginUUID(nil, NO);
     SRLSetAuthoritativeLoginUUID(nil, YES);
+}
+
+static void SRLEnsureUnprotectedDir(NSString *dir) {
+    if ([dir length] == 0) return;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSDictionary *attrs = @{NSFileProtectionKey: NSFileProtectionNone};
+    [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:attrs error:NULL];
+    [fm setAttributes:attrs ofItemAtPath:dir error:NULL];
 }
 
 static NSString *SRLVaultFilePath(void) {
@@ -266,7 +436,7 @@ static NSString *SRLVaultFilePath(void) {
         NSArray *dirs = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES);
         NSString *dir = [dirs firstObject];
         if ([dir length] > 0) {
-            [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL];
+            if (!gIsAppExtension) SRLEnsureUnprotectedDir(dir);
             path = [[dir stringByAppendingPathComponent:@".srl_session_vault.plist"] retain];
         }
     });
@@ -280,17 +450,36 @@ static NSString *SRLVaultBackupFilePath(void) {
         NSArray *dirs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
         NSString *dir = [dirs firstObject];
         if ([dir length] > 0) {
-            [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL];
+            if (!gIsAppExtension) SRLEnsureUnprotectedDir(dir);
             path = [[dir stringByAppendingPathComponent:@".srl_session_vault.plist"] retain];
         }
     });
     return path;
 }
 
-static NSMutableDictionary *SRLLoadPlistDictAtPath(NSString *path) {
+static NSString *SRLVaultPrefsFilePath(void) {
+    static NSString *path = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSString *home = NSHomeDirectory();
+        if ([home length] > 0) {
+            NSString *dir = [home stringByAppendingPathComponent:@"Library/Preferences"];
+            if (!gIsAppExtension) SRLEnsureUnprotectedDir(dir);
+            path = [[dir stringByAppendingPathComponent:@".srl_session_vault.plist"] retain];
+        }
+    });
+    return path;
+}
+
+static NSMutableDictionary *SRLLoadPlistDictAtPath(NSString *path, BOOL *outLockedOnDisk) {
     if ([path length] == 0) return nil;
+    struct stat st;
+    BOOL existsNonEmpty = (stat([path fileSystemRepresentation], &st) == 0 && st.st_size > 0);
     NSData *data = [NSData dataWithContentsOfFile:path];
-    if ([data length] == 0) return nil;
+    if ([data length] == 0) {
+        if (existsNonEmpty && outLockedOnDisk) *outLockedOnDisk = YES;
+        return nil;
+    }
     id obj = [NSPropertyListSerialization propertyListWithData:data
                                                        options:NSPropertyListMutableContainersAndLeaves
                                                         format:NULL
@@ -304,39 +493,82 @@ static NSMutableDictionary *SRLLoadPlistDictAtPath(NSString *path) {
     return nil;
 }
 
+static void SRLPersistVaultLocked(NSDictionary *vault);
+
 // Must be called on SRLVaultQueue().
 static NSMutableDictionary *SRLLoadVaultLocked(void) {
     if (gVaultCache) return gVaultCache;
-    NSMutableDictionary *loaded = SRLLoadPlistDictAtPath(SRLVaultFilePath());
+    BOOL anyLocked = NO;
+    NSMutableDictionary *loaded = SRLLoadPlistDictAtPath(SRLVaultFilePath(), &anyLocked);
     if (!loaded) {
-        loaded = SRLLoadPlistDictAtPath(SRLVaultBackupFilePath());
+        loaded = SRLLoadPlistDictAtPath(SRLVaultBackupFilePath(), &anyLocked);
     }
     if (!loaded) {
-        loaded = [[NSMutableDictionary alloc] init];
+        loaded = SRLLoadPlistDictAtPath(SRLVaultPrefsFilePath(), &anyLocked);
     }
-    gVaultCache = loaded;
+    if (loaded) {
+        gVaultCache = loaded;
+        gVaultDiskWasLocked = NO;
+        SRLLog(@"vault loaded (%lu keys, fxItems=%lu)", (unsigned long)[gVaultCache count],
+               (unsigned long)[[gVaultCache objectForKey:@"fxItems"] count]);
+        // Immediately upgrade any legacy Class-C vault files to Class-D across all 3 mirrors.
+        if (!gIsAppExtension && !gVaultUpgradedProtection) {
+            gVaultUpgradedProtection = YES;
+            SRLPersistVaultLocked(gVaultCache);
+        }
+        return gVaultCache;
+    }
+    if (anyLocked) {
+        // Never poison gVaultCache or overwrite disk when an existing non-empty vault is locked (e.g. BFU prewarm).
+        if (!gVaultDiskWasLocked) SRLLog(@"vault file exists but is unreadable (device locked); writes paused");
+        gVaultDiskWasLocked = YES;
+        return [[[NSMutableDictionary alloc] init] autorelease];
+    }
+    gVaultDiskWasLocked = NO;
+    SRLLog(@"no vault on disk yet; starting empty");
+    gVaultCache = [[NSMutableDictionary alloc] init];
     return gVaultCache;
 }
 
 static void SRLWriteVaultDataToPath(NSData *data, NSString *path) {
-    if ([data length] == 0 || [path length] == 0) return;
+    if (gIsAppExtension || [data length] == 0 || [path length] == 0) return;
     [data writeToFile:path
-              options:(NSDataWritingAtomic | NSDataWritingFileProtectionCompleteUntilFirstUserAuthentication)
+              options:(NSDataWritingAtomic | NSDataWritingFileProtectionNone)
                 error:NULL];
+    [[NSFileManager defaultManager] setAttributes:@{NSFileProtectionKey: NSFileProtectionNone}
+                                     ofItemAtPath:path
+                                            error:NULL];
     NSURL *url = [NSURL fileURLWithPath:path];
     [url setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:NULL];
 }
 
 // Must be called on SRLVaultQueue().
-static void SRLPersistVaultLocked(NSDictionary *vault) {
-    if (!vault) return;
-    NSData *data = [NSPropertyListSerialization dataWithPropertyList:vault
+static void SRLFlushVaultLocked(void) {
+    gVaultFlushScheduled = NO;
+    if (!gVaultDirty || !gVaultCache || gIsAppExtension || gVaultDiskWasLocked) return;
+    gVaultDirty = NO;
+    NSData *data = [NSPropertyListSerialization dataWithPropertyList:gVaultCache
                                                               format:NSPropertyListBinaryFormat_v1_0
                                                              options:0
                                                                error:NULL];
     if ([data length] == 0) return;
     SRLWriteVaultDataToPath(data, SRLVaultFilePath());
     SRLWriteVaultDataToPath(data, SRLVaultBackupFilePath());
+    SRLWriteVaultDataToPath(data, SRLVaultPrefsFilePath());
+}
+
+// Must be called on SRLVaultQueue(). Coalesces bursts of changes into one write off the caller's
+// thread; resign-active / background / terminate force an immediate flush before a kill can land.
+static void SRLPersistVaultLocked(NSDictionary *vault) {
+    if (!vault || gIsAppExtension || gVaultDiskWasLocked) return;
+    gVaultDirty = YES;
+    if (gVaultFlushScheduled) return;
+    gVaultFlushScheduled = YES;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), SRLVaultQueue(), ^{
+        @autoreleasepool {
+            SRLFlushVaultLocked();
+        }
+    });
 }
 
 static BOOL SRLIsPrimarySessionServiceID(NSString *svc) {
@@ -422,9 +654,29 @@ static void SRLVaultClearActiveSessionOnly(void) {
     dispatch_sync(SRLVaultQueue(), ^{
         @autoreleasepool {
             NSMutableDictionary *vault = SRLLoadVaultLocked();
+            NSMutableSet *loggedOutUIDs = [NSMutableSet set];
+            for (NSString *k in @[@"lsActiveUID", @"fbActiveUID"]) {
+                id v = [vault objectForKey:k];
+                if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0) [loggedOutUIDs addObject:v];
+            }
             SRLRemoveSessionScopedFromBucketLocked(vault, @"lsItems", @"lsByUser", @"lsActiveUID");
             SRLRemoveSessionScopedFromBucketLocked(vault, @"fbItems", @"fbByUser", @"fbActiveUID");
-            [vault removeObjectForKey:@"fxItems"];
+            // Only drop the logged-out account's FX/SSO entries; other saved accounts stay switchable.
+            NSArray *fx = [vault objectForKey:@"fxItems"];
+            if ([loggedOutUIDs count] > 0 && [fx isKindOfClass:[NSArray class]]) {
+                NSMutableArray *kept = [NSMutableArray arrayWithCapacity:[fx count]];
+                for (id e in fx) {
+                    id uid = [e isKindOfClass:[NSDictionary class]] ? [(NSDictionary *)e objectForKey:@"userID"] : nil;
+                    if ([e isKindOfClass:[NSDictionary class]] && ![loggedOutUIDs containsObject:uid]) [kept addObject:e];
+                }
+                if ([kept count] > 0) {
+                    [vault setObject:kept forKey:@"fxItems"];
+                } else {
+                    [vault removeObjectForKey:@"fxItems"];
+                }
+            } else {
+                [vault removeObjectForKey:@"fxItems"];
+            }
             [vault removeObjectForKey:@"loginUUID"];
             [vault removeObjectForKey:@"fbLoginUUID"];
             SRLPersistVaultLocked(vault);
@@ -433,10 +685,12 @@ static void SRLVaultClearActiveSessionOnly(void) {
 }
 
 static void SRLBeginExplicitLogout(void) {
+    SRLRememberWindowFromUIDsIfIdle();
     os_unfair_lock_lock(&gLogoutLock);
-    gExplicitLogoutUntil = CFAbsoluteTimeGetCurrent() + 20.0;
+    gExplicitLogoutUntil = CFAbsoluteTimeGetCurrent() + 45.0;
     gAccountSwitchUntil = 0.0;
     os_unfair_lock_unlock(&gLogoutLock);
+    SRLLog(@"explicit logout window opened (45s); clearing active session from vault");
     SRLSetAuthoritativeLoginUUID(nil, NO);
     SRLSetAuthoritativeLoginUUID(nil, YES);
     SRLVaultClearActiveSessionOnly();
@@ -517,10 +771,103 @@ static BOOL SRLIsValidKeychainItem(NSString *svc, id item, BOOL isFB) {
     return hasSec || hasGen;
 }
 
-static NSString *SRLResolvedKeychainAccessGroup(void) {
-    static NSString *resolved = nil;
+static NSString *SRLItemUserID(id item, BOOL isFB) {
+    SEL uidSel = sel_registerName("userID");
+    id uid = [item respondsToSelector:uidSel] ? ((id (*)(id, SEL))objc_msgSend)(item, uidSel) : nil;
+    if ([uid isKindOfClass:[NSString class]] && [(NSString *)uid length] > 0 && ![(NSString *)uid isEqualToString:@"0"]) {
+        return (NSString *)uid;
+    }
+    SEL genSel = sel_registerName("genericData");
+    if (isFB && [item respondsToSelector:genSel]) {
+        id gen = ((id (*)(id, SEL))objc_msgSend)(item, genSel);
+        id pUid = [gen isKindOfClass:[NSDictionary class]] ? [(NSDictionary *)gen objectForKey:kSRLKeyFBProfileFBID] : nil;
+        if ([pUid isKindOfClass:[NSString class]] && [(NSString *)pUid length] > 0) return (NSString *)pUid;
+    }
+    return nil;
+}
+
+// A primary session for a *different* account means the logout/switch finished: close the window so
+// the shield re-arms immediately. Re-saving the account we started from keeps the window open.
+static void SRLEndWindowAfterPrimarySave(id item, BOOL isFB) {
+    if (!SRLIsSessionTeardownAllowed()) return;
+    NSString *uid = SRLItemUserID(item, isFB);
+    os_unfair_lock_lock(&gLogoutLock);
+    BOOL sameAccount = [uid length] > 0 && [gWindowFromUIDs containsObject:uid];
+    os_unfair_lock_unlock(&gLogoutLock);
+    if (sameAccount) {
+        SRLLog(@"primary re-saved for starting account %@; logout/switch window kept", uid);
+        return;
+    }
+    SRLLog(@"new primary session saved (uid=%@); logout/switch window closed", uid ?: @"?");
+    SRLCancelExplicitLogout();
+}
+
+static CFTypeRef SRLCopySelfEntitlement(CFStringRef key) {
+    if (!key) return NULL;
+    static SRLSecTaskCreateFromSelfFn createFn = NULL;
+    static SRLSecTaskCopyValueForEntitlementFn copyFn = NULL;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
+        createFn = (SRLSecTaskCreateFromSelfFn)dlsym(RTLD_DEFAULT, "SecTaskCreateFromSelf");
+        copyFn = (SRLSecTaskCopyValueForEntitlementFn)dlsym(RTLD_DEFAULT, "SecTaskCopyValueForEntitlement");
+    });
+    if (!createFn || !copyFn) return NULL;
+    CFTypeRef task = createFn(kCFAllocatorDefault);
+    if (!task) return NULL;
+    CFTypeRef val = copyFn(task, key, NULL);
+    CFRelease(task);
+    return val;
+}
+
+static os_unfair_lock gAGLock = OS_UNFAIR_LOCK_INIT;
+static NSString *gResolvedAG = nil;
+
+static BOOL SRLIsUsableAccessGroup(id ag) {
+    return [ag isKindOfClass:[NSString class]] &&
+           [(NSString *)ag length] > 0 &&
+           ![(NSString *)ag hasPrefix:@"T84QZS65DQ."] &&
+           [(NSString *)ag rangeOfString:@"*"].location == NSNotFound;
+}
+
+// Returns a +1 copy of the signed default group, read in-process (works while locked). Wildcards are skipped.
+static NSString *SRLCopyEntitlementAccessGroup(void) {
+    NSString *found = nil;
+    CFTypeRef kag = SRLCopySelfEntitlement(CFSTR("keychain-access-groups"));
+    if (kag) {
+        if (CFGetTypeID(kag) == CFArrayGetTypeID()) {
+            for (id item in (NSArray *)kag) {
+                if (SRLIsUsableAccessGroup(item)) {
+                    found = [(NSString *)item copy];
+                    break;
+                }
+            }
+        }
+        CFRelease(kag);
+    }
+    if (!found) {
+        CFTypeRef appID = SRLCopySelfEntitlement(CFSTR("application-identifier"));
+        if (appID) {
+            if (CFGetTypeID(appID) == CFStringGetTypeID() && SRLIsUsableAccessGroup((id)appID)) {
+                found = [(NSString *)appID copy];
+            }
+            CFRelease(appID);
+        }
+    }
+    return found;
+}
+
+static NSString *SRLResolvedKeychainAccessGroup(void) {
+    os_unfair_lock_lock(&gAGLock);
+    if (gResolvedAG) {
+        NSString *cached = [[gResolvedAG retain] autorelease];
+        os_unfair_lock_unlock(&gAGLock);
+        return cached;
+    }
+    os_unfair_lock_unlock(&gAGLock);
+
+    // Probe first: it matches what SecItem hooks (MessengerPlus / FBSideloadfix) actually store under.
+    NSString *found = nil;
+    {
         @autoreleasepool {
             NSDictionary *searchQuery = @{
                 (id)kSecClass: (id)kSecClassGenericPassword,
@@ -546,25 +893,47 @@ static NSString *SRLResolvedKeychainAccessGroup(void) {
             }
             if (status == errSecSuccess && result && CFGetTypeID(result) == CFDictionaryGetTypeID()) {
                 id ag = [(NSDictionary *)result objectForKey:(id)kSecAttrAccessGroup];
-                if ([ag isKindOfClass:[NSString class]] && [(NSString *)ag length] > 0) {
-                    resolved = [(NSString *)ag copy];
+                if (SRLIsUsableAccessGroup(ag)) {
+                    found = [(NSString *)ag copy];
                 }
             }
             if (result) CFRelease(result);
         }
-    });
-    return resolved;
+    }
+
+    if (found) {
+        os_unfair_lock_lock(&gAGLock);
+        BOOL isNew = (gResolvedAG == nil);
+        if (isNew) gResolvedAG = [found retain];
+        NSString *ret = [[gResolvedAG retain] autorelease];
+        os_unfair_lock_unlock(&gAGLock);
+        if (isNew) SRLLog(@"keychain access group resolved by probe: %@", ret);
+        [found release];
+        return ret;
+    }
+    // Probe failed (locked keychain on BFU / respring): use the entitlement without caching so the probe retries later.
+    NSString *fallback = [SRLCopyEntitlementAccessGroup() autorelease];
+    static BOOL loggedFallback = NO;
+    if (!loggedFallback) {
+        loggedFallback = YES;
+        SRLLog(@"keychain probe failed (locked?); using entitlement group %@ until unlock", fallback ?: @"<none>");
+    }
+    return fallback;
+}
+
+static NSString *SRLNormalizeAccessGroup(id ag) {
+    BOOL needsFix = ![ag isKindOfClass:[NSString class]] ||
+                    [(NSString *)ag length] == 0 ||
+                    [(NSString *)ag hasPrefix:@"T84QZS65DQ."];
+    if (!needsFix) return (NSString *)ag;
+    NSString *probed = SRLResolvedKeychainAccessGroup();
+    if ([probed length] > 0) return probed;
+    return [ag isKindOfClass:[NSString class]] ? (NSString *)ag : nil;
 }
 
 static id SRLResolveAccessGroupHook(id self, SEL _cmd, NoArgObjIMP orig) {
     id ag = orig ? orig(self, _cmd) : nil;
-    if ([ag isKindOfClass:[NSString class]] && [(NSString *)ag hasPrefix:@"T84QZS65DQ."]) {
-        NSString *probed = SRLResolvedKeychainAccessGroup();
-        if ([probed length] > 0 && ![probed hasPrefix:@"T84QZS65DQ."]) {
-            return probed;
-        }
-    }
-    return ag;
+    return SRLNormalizeAccessGroup(ag);
 }
 
 static BOOL SRLIsAfterFirstUnlockCFAttr(const void *attr) {
@@ -636,12 +1005,16 @@ static void SRLWriteUUIDToDefaultsObject(NSUserDefaults *ud, NSString *uuid, NSS
     if (!ud || [uuid length] == 0 || [key length] == 0) return;
     BOOL prev = tInUDHook;
     tInUDHook = YES;
-    if (gOrigUDSetObjectForKey) {
-        gOrigUDSetObjectForKey(ud, sel_registerName("setObject:forKey:"), uuid, key);
-    } else {
-        [ud setObject:uuid forKey:key];
+    id cur = gOrigUDObjectForKey ? gOrigUDObjectForKey(ud, sel_registerName("objectForKey:"), key) : [ud objectForKey:key];
+    // Skip the write + synchronize IPC when the value is already correct (this runs on every keychain load).
+    if (![cur isKindOfClass:[NSString class]] || ![(NSString *)cur isEqualToString:uuid]) {
+        if (gOrigUDSetObjectForKey) {
+            gOrigUDSetObjectForKey(ud, sel_registerName("setObject:forKey:"), uuid, key);
+        } else {
+            [ud setObject:uuid forKey:key];
+        }
+        [ud synchronize];
     }
-    [ud synchronize];
     tInUDHook = prev;
 }
 
@@ -687,52 +1060,73 @@ static NSString *SRLVaultGetUUIDForKey(NSString *vaultKey, NSString *fallbackBuc
     return [result autorelease];
 }
 
-static BOOL SRLVaultHasActiveSession(void) {
+static BOOL SRLVaultHasActiveSessionForApp(BOOL isFB) {
     __block BOOL has = NO;
     dispatch_sync(SRLVaultQueue(), ^{
         @autoreleasepool {
             NSMutableDictionary *vault = SRLLoadVaultLocked();
-            NSDictionary *lsItems = [vault objectForKey:@"lsItems"];
-            if ([lsItems isKindOfClass:[NSDictionary class]] && [lsItems objectForKey:kSRLServiceMessenger]) {
+            if (gVaultDiskWasLocked) {
                 has = YES;
                 return;
             }
-            id lsActive = [vault objectForKey:@"lsActiveUID"];
-            if ([lsActive isKindOfClass:[NSString class]] && [(NSString *)lsActive length] > 0) {
-                NSDictionary *lsByUser = [vault objectForKey:@"lsByUser"];
-                NSDictionary *perUser = [lsByUser isKindOfClass:[NSDictionary class]] ? [lsByUser objectForKey:kSRLServiceMessenger] : nil;
-                if ([perUser isKindOfClass:[NSDictionary class]] && [perUser objectForKey:lsActive]) {
+            if (!isFB) {
+                NSDictionary *lsItems = [vault objectForKey:@"lsItems"];
+                if ([lsItems isKindOfClass:[NSDictionary class]] && [lsItems objectForKey:kSRLServiceMessenger]) {
                     has = YES;
                     return;
                 }
-            }
-            NSDictionary *fbItems = [vault objectForKey:@"fbItems"];
-            if ([fbItems isKindOfClass:[NSDictionary class]]) {
-                for (id k in fbItems) {
-                    if ([k isKindOfClass:[NSString class]] && SRLIsPrimarySessionServiceID((NSString *)k)) {
+                id lsActive = [vault objectForKey:@"lsActiveUID"];
+                if ([lsActive isKindOfClass:[NSString class]] && [(NSString *)lsActive length] > 0) {
+                    NSDictionary *lsByUser = [vault objectForKey:@"lsByUser"];
+                    NSDictionary *perUser = [lsByUser isKindOfClass:[NSDictionary class]] ? [lsByUser objectForKey:kSRLServiceMessenger] : nil;
+                    if ([perUser isKindOfClass:[NSDictionary class]] && [perUser objectForKey:lsActive]) {
                         has = YES;
                         return;
                     }
                 }
-            }
-            id fbActive = [vault objectForKey:@"fbActiveUID"];
-            if ([fbActive isKindOfClass:[NSString class]] && [(NSString *)fbActive length] > 0) {
-                NSDictionary *fbByUser = [vault objectForKey:@"fbByUser"];
-                if ([fbByUser isKindOfClass:[NSDictionary class]]) {
-                    for (id k in fbByUser) {
+                NSArray *fxItems = [vault objectForKey:@"fxItems"];
+                if ([fxItems isKindOfClass:[NSArray class]] && [fxItems count] > 0) {
+                    has = YES;
+                }
+            } else {
+                NSDictionary *fbItems = [vault objectForKey:@"fbItems"];
+                if ([fbItems isKindOfClass:[NSDictionary class]]) {
+                    for (id k in fbItems) {
                         if ([k isKindOfClass:[NSString class]] && SRLIsPrimarySessionServiceID((NSString *)k)) {
-                            NSDictionary *perUser = [fbByUser objectForKey:k];
-                            if ([perUser isKindOfClass:[NSDictionary class]] && [perUser objectForKey:fbActive]) {
+                            has = YES;
+                            return;
+                        }
+                    }
+                }
+                id fbActive = [vault objectForKey:@"fbActiveUID"];
+                if ([fbActive isKindOfClass:[NSString class]] && [(NSString *)fbActive length] > 0) {
+                    NSDictionary *fbByUser = [vault objectForKey:@"fbByUser"];
+                    if ([fbByUser isKindOfClass:[NSDictionary class]]) {
+                        for (id k in fbByUser) {
+                            if ([k isKindOfClass:[NSString class]] && SRLIsPrimarySessionServiceID((NSString *)k)) {
+                                NSDictionary *perUser = [fbByUser objectForKey:k];
+                                if ([perUser isKindOfClass:[NSDictionary class]] && [perUser objectForKey:fbActive]) {
+                                    has = YES;
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+                NSArray *fxItems = [vault objectForKey:@"fxItems"];
+                if ([fxItems isKindOfClass:[NSArray class]]) {
+                    for (id obj in fxItems) {
+                        if (![obj isKindOfClass:[NSDictionary class]]) continue;
+                        id appSrc = [(NSDictionary *)obj objectForKey:@"appSource"];
+                        if ([appSrc isKindOfClass:[NSNumber class]]) {
+                            NSInteger v = [(NSNumber *)appSrc integerValue];
+                            if (v == 0 || v == 1) {
                                 has = YES;
                                 return;
                             }
                         }
                     }
                 }
-            }
-            NSArray *fxItems = [vault objectForKey:@"fxItems"];
-            if ([fxItems isKindOfClass:[NSArray class]] && [fxItems count] > 0) {
-                has = YES;
             }
         }
     });
@@ -796,7 +1190,7 @@ static id SRLInstantiateKeychainItemFromEntry(NSString *svc, NSDictionary *entry
 }
 
 static void SRLVaultSaveKeychainItem(NSString *svc, NSString *ctrlUID, id item, BOOL isFB) {
-    if (!SRLIsValidKeychainItem(svc, item, isFB)) return;
+    if (gIsAppExtension || !SRLIsValidKeychainItem(svc, item, isFB)) return;
     id uid = ((id (*)(id, SEL))objc_msgSend)(item, sel_registerName("userID"));
     id sec = ((id (*)(id, SEL))objc_msgSend)(item, sel_registerName("secretValue"));
     id gen = ((id (*)(id, SEL))objc_msgSend)(item, sel_registerName("genericData"));
@@ -1062,10 +1456,11 @@ static void SRLVaultRemoveKeychainItem(NSString *svc, NSString *ctrlUID, BOOL is
     [ctrlUIDCopy release];
 }
 
-static void SRLVaultSaveFXItems(NSArray *items) {
-    if (![items isKindOfClass:[NSArray class]] || [items count] == 0) return;
+static void SRLVaultUpsertFXItems(NSArray *items) {
+    if (gIsAppExtension || ![items isKindOfClass:[NSArray class]] || [items count] == 0) return;
     NSMutableArray *serialized = [[NSMutableArray alloc] initWithCapacity:[items count]];
-    NSString *discoveredUUID = nil;
+    NSString *discoveredLSUUID = nil;
+    NSString *discoveredFBUUID = nil;
 
     SEL uidSel = sel_registerName("userID");
     SEL tokSel = sel_registerName("authToken");
@@ -1090,10 +1485,12 @@ static void SRLVaultSaveFXItems(NSArray *items) {
         id cleanGen = SRLSanitizePlistObject(gen, 0);
         if ([cleanGen isKindOfClass:[NSDictionary class]]) {
             [d setObject:cleanGen forKey:@"genericData"];
-            if (appSrc == 5 && !discoveredUUID) {
-                id u = [(NSDictionary *)cleanGen objectForKey:kSRLKeyLoginUUID];
-                if ([u isKindOfClass:[NSString class]] && [(NSString *)u length] > 0) {
-                    discoveredUUID = [(NSString *)u copy];
+            id u = [(NSDictionary *)cleanGen objectForKey:kSRLKeyLoginUUID];
+            if ([u isKindOfClass:[NSString class]] && [(NSString *)u length] > 0) {
+                if (appSrc == 5 && !discoveredLSUUID) {
+                    discoveredLSUUID = [(NSString *)u copy];
+                } else if ((appSrc == 0 || appSrc == 1) && !discoveredFBUUID) {
+                    discoveredFBUUID = [(NSString *)u copy];
                 }
             }
         }
@@ -1113,10 +1510,17 @@ static void SRLVaultSaveFXItems(NSArray *items) {
                     [vault setObject:serialized forKey:@"fxItems"];
                     changed = YES;
                 }
-                if (discoveredUUID) {
+                if (discoveredLSUUID) {
                     id curUUID = [vault objectForKey:@"loginUUID"];
-                    if (![curUUID isKindOfClass:[NSString class]] || ![(NSString *)curUUID isEqualToString:discoveredUUID]) {
-                        [vault setObject:discoveredUUID forKey:@"loginUUID"];
+                    if (![curUUID isKindOfClass:[NSString class]] || ![(NSString *)curUUID isEqualToString:discoveredLSUUID]) {
+                        [vault setObject:discoveredLSUUID forKey:@"loginUUID"];
+                        changed = YES;
+                    }
+                }
+                if (discoveredFBUUID) {
+                    id curFBUUID = [vault objectForKey:@"fbLoginUUID"];
+                    if (![curFBUUID isKindOfClass:[NSString class]] || ![(NSString *)curFBUUID isEqualToString:discoveredFBUUID]) {
+                        [vault setObject:discoveredFBUUID forKey:@"fbLoginUUID"];
                         changed = YES;
                     }
                 }
@@ -1127,7 +1531,13 @@ static void SRLVaultSaveFXItems(NSArray *items) {
         });
     }
 
-    [discoveredUUID release];
+    if (!SRLIsSessionTeardownAllowed()) {
+        if (discoveredLSUUID) SRLSyncLoginUUIDToDefaults(discoveredLSUUID, NO);
+        if (discoveredFBUUID) SRLSyncLoginUUIDToDefaults(discoveredFBUUID, YES);
+    }
+
+    [discoveredLSUUID release];
+    [discoveredFBUUID release];
     [serialized release];
 }
 
@@ -1190,6 +1600,40 @@ static NSArray *SRLVaultRestoreFXItems(void) {
     return [restored count] > 0 ? restored : nil;
 }
 
+static BOOL SRLIsRecoverableKeychainError(NSError *err) {
+    NSError *cur = err;
+    for (int depth = 0; cur && depth < 4; depth++) {
+        if (![cur isKindOfClass:[NSError class]]) break;
+        NSInteger code = [cur code];
+        if (code == errSecMissingEntitlement || code == errSecInteractionNotAllowed) {
+            return YES;
+        }
+        NSDictionary *info = [cur userInfo];
+        id underlying = [info isKindOfClass:[NSDictionary class]] ? [info objectForKey:NSUnderlyingErrorKey] : nil;
+        cur = [underlying isKindOfClass:[NSError class]] ? (NSError *)underlying : nil;
+    }
+    return NO;
+}
+
+static NSString *SRLVaultCopyActiveUID(BOOL isFB) {
+    __block NSString *uid = nil;
+    dispatch_sync(SRLVaultQueue(), ^{
+        @autoreleasepool {
+            id v = [SRLLoadVaultLocked() objectForKey:(isFB ? @"fbActiveUID" : @"lsActiveUID")];
+            if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] > 0) uid = [(NSString *)v copy];
+        }
+    });
+    return [uid autorelease];
+}
+
+// A per-user session item of an account that is not the active one: removing it is the user removing a
+// saved account (or the app pruning an expired one), never a kick of the current session.
+static BOOL SRLIsRemovableSavedAccountItem(NSString *svc, NSString *ctrlUID, BOOL isFB) {
+    if ([ctrlUID length] == 0 || !SRLIsSessionScopedServiceID(svc) || SRLIsPermanentProtectedServiceID(svc)) return NO;
+    NSString *active = SRLVaultCopyActiveUID(isFB);
+    return [active length] > 0 && ![active isEqualToString:ctrlUID];
+}
+
 #pragma mark - Part 2: Shared Keychain Controller Helpers (LSKeychainItemController & FBKeychainItemController)
 
 static void SRLAsyncReseedKeychainItem(id controller, id item, BOOL isFB) {
@@ -1234,6 +1678,7 @@ static id SRLHandleLoadItemSync(id self, SEL _cmd, NSError **outError, LoadItemS
                 if ([uuid length] > 0) SRLSyncLoginUUIDToDefaults(uuid, isFB);
             }
             SRLAsyncReseedKeychainItem(self, restored, isFB);
+            SRLLog(@"restored %@ (uid=%@) from vault after empty/invalid keychain load", svc, ctrlUID ?: @"-");
             return restored;
         }
     }
@@ -1269,6 +1714,7 @@ static void SRLHandleLoadItemAsync(id self, SEL _cmd, id targetQueue, id onSucce
                     if ([uuid length] > 0) SRLSyncLoginUUIDToDefaults(uuid, isFB);
                 }
                 SRLAsyncReseedKeychainItem(self, restored, isFB);
+                SRLLog(@"restored %@ (uid=%@) from vault after empty/failed async keychain load", svcCopy, ctrlUIDCopy ?: @"-");
                 if (origSuccess) origSuccess(restored);
                 return;
             }
@@ -1285,6 +1731,7 @@ static void SRLHandleLoadItemAsync(id self, SEL _cmd, id targetQueue, id onSucce
                     if ([uuid length] > 0) SRLSyncLoginUUIDToDefaults(uuid, isFB);
                 }
                 SRLAsyncReseedKeychainItem(self, restored, isFB);
+                SRLLog(@"restored %@ (uid=%@) from vault after empty/failed async keychain load", svcCopy, ctrlUIDCopy ?: @"-");
                 if (origSuccess) origSuccess(restored);
                 return;
             }
@@ -1309,7 +1756,7 @@ static BOOL SRLHandleSaveOrCreateItemSync(id self, SEL _cmd, id item, NSError **
     }
     NSString *ctrlUID = SRLKeychainUserID(self);
     if (SRLIsPrimarySessionServiceID(svc) && [ctrlUID length] == 0) {
-        SRLCancelExplicitLogout();
+        SRLEndWindowAfterPrimarySave(item, isFB);
     }
     id upgraded = SRLCopyItemWithAfterFirstUnlock(item, isFB);
     id targetItem = upgraded ? upgraded : item;
@@ -1324,7 +1771,8 @@ static BOOL SRLHandleSaveOrCreateItemSync(id self, SEL _cmd, id item, NSError **
             ok = saveIMP(self, sel_registerName("saveItem:error:"), targetItem, &localErr);
         }
     }
-    if (!ok && localErr && [localErr code] == errSecMissingEntitlement) {
+    if (!ok && SRLIsRecoverableKeychainError(localErr)) {
+        SRLLog(@"swallowed keychain save error %ld for %@ (kept in vault)", (long)[localErr code], svc);
         ok = YES;
         localErr = nil;
     }
@@ -1341,7 +1789,7 @@ static void SRLHandleSaveOrCreateItemAsync(id self, SEL _cmd, id item, id target
     }
     NSString *ctrlUID = SRLKeychainUserID(self);
     if (SRLIsPrimarySessionServiceID(svc) && [ctrlUID length] == 0) {
-        SRLCancelExplicitLogout();
+        SRLEndWindowAfterPrimarySave(item, isFB);
     }
     id upgraded = SRLCopyItemWithAfterFirstUnlock(item, isFB);
     id targetItem = upgraded ? upgraded : item;
@@ -1357,7 +1805,8 @@ static void SRLHandleSaveOrCreateItemAsync(id self, SEL _cmd, id item, id target
                 return;
             }
         }
-        if (err && [err code] == errSecMissingEntitlement) {
+        if (SRLIsRecoverableKeychainError(err)) {
+            SRLLog(@"swallowed async keychain save error %ld (kept in vault)", (long)[err code]);
             if (origSuccess) origSuccess();
             return;
         }
@@ -1389,7 +1838,7 @@ static SRLKeychainUpdateBlock SRLWrapUpdateBlock(NSString *svc, NSString *ctrlUI
         id updated = origUpdate(seedItem);
         if (SRLIsValidKeychainItem(svcCopy, updated, isFB)) {
             if (SRLIsPrimarySessionServiceID(svcCopy) && [ctrlUIDCopy length] == 0) {
-                SRLCancelExplicitLogout();
+                SRLEndWindowAfterPrimarySave(updated, isFB);
             }
             id upgraded = SRLCopyItemWithAfterFirstUnlock(updated, isFB);
             id finalItem = upgraded ? [upgraded autorelease] : updated;
@@ -1413,7 +1862,8 @@ static BOOL SRLHandleUpdateItemSync(id self, SEL _cmd, id updateBlock, NSError *
     SRLKeychainUpdateBlock wrapped = SRLWrapUpdateBlock(svc, ctrlUID, updateBlock, isFB);
     NSError *localErr = nil;
     BOOL ok = orig(self, _cmd, wrapped, &localErr);
-    if (!ok && localErr && [localErr code] == errSecMissingEntitlement) {
+    if (!ok && SRLIsRecoverableKeychainError(localErr)) {
+        SRLLog(@"swallowed keychain update error %ld for %@ (seeded from vault)", (long)[localErr code], svc);
         id restored = SRLVaultRestoreKeychainItem(svc, ctrlUID, isFB);
         wrapped(restored);
         ok = YES;
@@ -1438,7 +1888,8 @@ static void SRLHandleUpdateItemAsync(id self, SEL _cmd, id updateBlock, id targe
     NSString *ctrlUIDCopy = [ctrlUID copy];
 
     SRLKeychainErrorBlock wrappedError = [^(NSError *err) {
-        if (err && [err code] == errSecMissingEntitlement) {
+        if (SRLIsRecoverableKeychainError(err)) {
+            SRLLog(@"swallowed async keychain update error %ld for %@ (seeded from vault)", (long)[err code], svcCopy);
             id restored = SRLVaultRestoreKeychainItem(svcCopy, ctrlUIDCopy, isFB);
             wrapped(restored);
             if (origSuccess) origSuccess();
@@ -1459,11 +1910,19 @@ static void SRLHandleUpdateItemAsync(id self, SEL _cmd, id updateBlock, id targe
 
 static BOOL SRLHandleRemoveItemSync(id self, SEL _cmd, NSError **outError, BoolErrIMP orig, BOOL isFB) {
     NSString *svc = SRLKeychainServiceID(self);
-    if (SRLIsPermanentProtectedServiceID(svc)) {
+    if (gIsAppExtension || SRLIsPermanentProtectedServiceID(svc)) {
+        SRLLog(@"blocked keychain removal of protected %@", svc);
         if (outError) *outError = nil;
         return YES;
     }
+    NSString *removeUID = SRLKeychainUserID(self);
+    if (SRLIsRemovableSavedAccountItem(svc, removeUID, isFB)) {
+        SRLLog(@"allowing removal of saved account %@ uid=%@ (not active)", svc, removeUID);
+        SRLVaultRemoveKeychainItem(svc, removeUID, isFB);
+        return orig(self, _cmd, outError);
+    }
     if (!SRLIsSessionTeardownAllowed() && SRLIsVaultedServiceID(svc)) {
+        SRLLog(@"blocked keychain removal of %@ (no logout in progress)", svc);
         if (outError) *outError = nil;
         return YES;
     }
@@ -1475,7 +1934,15 @@ static BOOL SRLHandleRemoveItemSync(id self, SEL _cmd, NSError **outError, BoolE
 
 static void SRLHandleRemoveItemAsync(id self, SEL _cmd, id targetQueue, id onSuccess, id onError, KeychainQueueCallbacksIMP orig, BOOL isFB) {
     NSString *svc = SRLKeychainServiceID(self);
-    if (SRLIsPermanentProtectedServiceID(svc) || (!SRLIsSessionTeardownAllowed() && SRLIsVaultedServiceID(svc))) {
+    NSString *removeUID = SRLKeychainUserID(self);
+    if (!gIsAppExtension && SRLIsRemovableSavedAccountItem(svc, removeUID, isFB)) {
+        SRLLog(@"allowing async removal of saved account %@ uid=%@ (not active)", svc, removeUID);
+        SRLVaultRemoveKeychainItem(svc, removeUID, isFB);
+        orig(self, _cmd, targetQueue, onSuccess, onError);
+        return;
+    }
+    if (gIsAppExtension || SRLIsPermanentProtectedServiceID(svc) || (!SRLIsSessionTeardownAllowed() && SRLIsVaultedServiceID(svc))) {
+        SRLLog(@"blocked async keychain removal of %@", svc);
         if (onSuccess) {
             SRLKeychainVoidBlock cbCopy = [(SRLKeychainVoidBlock)onSuccess copy];
             dispatch_queue_t q = targetQueue ? (dispatch_queue_t)targetQueue : dispatch_get_main_queue();
@@ -1585,6 +2052,7 @@ static id hook_udObjectForKey(id self, SEL _cmd, id key) {
                     gOrigUDSetObjectForKey(self, sel_registerName("setObject:forKey:"), authUUID, key);
                 }
                 tInUDHook = prev;
+                SRLLog(@"defaults %@ mismatched; forced authoritative login UUID", key);
             }
             return authUUID;
         }
@@ -1603,6 +2071,7 @@ static id hook_udObjectForKey(id self, SEL _cmd, id key) {
                 gOrigUDSetObjectForKey(self, sel_registerName("setObject:forKey:"), vaultUUID, key);
             }
             tInUDHook = prev;
+            SRLLog(@"defaults %@ was empty; restored login UUID from vault", key);
             return vaultUUID;
         }
     }
@@ -1630,6 +2099,7 @@ static void hook_udSetObjectForKey(id self, SEL _cmd, id value, id key) {
         return;
     }
     if (!SRLIsSessionTeardownAllowed()) {
+        SRLLog(@"blocked clearing defaults %@ (no logout in progress)", key);
         return;
     }
     if (SRLIsExplicitLogoutActive()) {
@@ -1653,6 +2123,7 @@ static void hook_udRemoveObjectForKey(id self, SEL _cmd, id key) {
         SRLRecordObservedDefaults((NSUserDefaults *)self, isFB);
     }
     if (!SRLIsSessionTeardownAllowed()) {
+        SRLLog(@"blocked clearing defaults %@ (no logout in progress)", key);
         return;
     }
     if (SRLIsExplicitLogoutActive()) {
@@ -1678,6 +2149,7 @@ static void hook_ncPostNote(id self, SEL _cmd, id note) {
     if ([note isKindOfClass:[NSNotification class]] &&
         SRLIsBlockedSessionKickNotif([(NSNotification *)note name]) &&
         !SRLIsExplicitLogoutActive()) {
+        SRLLog(@"blocked notification %@", [(NSNotification *)note name]);
         return;
     }
     gOrigNCPostNote(self, _cmd, note);
@@ -1685,6 +2157,7 @@ static void hook_ncPostNote(id self, SEL _cmd, id note) {
 
 static void hook_ncPostNameObjInfo(id self, SEL _cmd, id name, id obj, id userInfo) {
     if (SRLIsBlockedSessionKickNotif(name) && !SRLIsExplicitLogoutActive()) {
+        SRLLog(@"blocked notification %@", name);
         return;
     }
     gOrigNCPostNameObjInfo(self, _cmd, name, obj, userInfo);
@@ -1697,11 +2170,14 @@ static void hook_handleLogOut(
     id mailbox, NSUInteger entryPoint, BOOL shouldRetainSession,
     BOOL passwordlessLoginEnrolled, id completion
 ) {
-    // entryPoint == 0 is reserved for automatic/forced session kicks (invalid access token,
-    // invalid mqtt session, nil mailbox); user-initiated logout uses entryPoint >= 2.
-    if (entryPoint == 0 && !SRLIsSessionTeardownAllowed()) {
+    // Automatic kicks call this with entryPoint 0 (invalid token / mqtt / nil mailbox) or 0-1 from the
+    // DGW deauth handler in -[LSAppDelegate postLoginFlow:didUpdateMailbox:] (fires after failed media or
+    // sticker uploads), always with shouldRetainSession = NO. User logouts use 2, 3, 9, 12.
+    if ((entryPoint == 0 || (entryPoint == 1 && !shouldRetainSession)) && !SRLIsSessionTeardownAllowed()) {
+        SRLLog(@"blocked automatic Messenger logout (entryPoint=%lu)", (unsigned long)entryPoint);
         return;
     }
+    SRLLog(@"Messenger logout requested entryPoint=%lu retainSession=%d", (unsigned long)entryPoint, (int)shouldRetainSession);
     if (shouldRetainSession || SRLIsAccountSwitchActive()) {
         SRLBeginAccountSwitch();
     } else {
@@ -1730,31 +2206,42 @@ static void hook_logOutDiffActiveUser(id self, SEL _cmd, id authData, id complet
 }
 
 static void hook_willInvalidateToken(id self, SEL _cmd, id authStorage, id token) {
-    if (!SRLIsExplicitLogoutActive()) return;
+    if (!SRLIsExplicitLogoutActive()) {
+        SRLLog(@"blocked authStorage:willInvalidateAccessToken:");
+        return;
+    }
     gOrigWillInvalidateToken(self, _cmd, authStorage, token);
 }
 
 static void hook_didInvalidateToken(id self, SEL _cmd, id authStorage, id token, NSInteger accountType) {
     // accountType == 2 is guest user; all other account types trigger forced logout to Account Picker.
-    if (accountType != 2 && !SRLIsExplicitLogoutActive()) return;
+    if (accountType != 2 && !SRLIsExplicitLogoutActive()) {
+        SRLLog(@"blocked authStorage:didInvalidateAccessToken: (accountType=%ld)", (long)accountType);
+        return;
+    }
     gOrigDidInvalidateToken(self, _cmd, authStorage, token, accountType);
 }
 
 static void hook_presentLoginWindow(id self, SEL _cmd, id reason) {
-    if (!SRLIsExplicitLogoutActive() && SRLVaultHasActiveSession() && [reason isKindOfClass:[NSString class]]) {
+    if (!SRLIsExplicitLogoutActive() && SRLVaultHasActiveSessionForApp(NO) && [reason isKindOfClass:[NSString class]]) {
         NSString *r = (NSString *)reason;
         if ([r isEqualToString:@"invalid access token"] ||
             [r isEqualToString:@"invalid mqtt session"] ||
-            [r isEqualToString:@"Mailbox nil after Language Pack Download"]) {
+            [r isEqualToString:@"Mailbox nil after Language Pack Download"] ||
+            [r isEqualToString:@"Mailbox change after Language Pack Download"]) {
+            SRLLog(@"blocked Messenger login window (reason=%@)", r);
             return;
         }
     }
+    SRLLog(@"KICK SLIPPED: Messenger login window shown (reason=%@, explicitLogout=%d)", reason, (int)SRLIsExplicitLogoutActive());
     gOrigPresentLoginWindow(self, _cmd, reason);
 }
 
 static BOOL hook_isMissingUUID(id self, SEL _cmd, BOOL arg) {
+    if (gIsAppExtension) return NO;
     BOOL missing = gOrigIsMissingUUID(self, _cmd, arg);
-    if (missing && !SRLIsExplicitLogoutActive() && SRLVaultHasActiveSession()) {
+    if (missing && !SRLIsExplicitLogoutActive() && SRLVaultHasActiveSessionForApp(NO)) {
+        SRLLog(@"overrode isMissingExpectedUUIDInUserDefaults -> NO");
         return NO;
     }
     return missing;
@@ -1789,13 +2276,14 @@ static void hook_fxFetch(id self, SEL _cmd, id request, id completion) {
             }
         }
         if (hasValid) {
-            SRLVaultSaveFXItems(items);
+            SRLVaultUpsertFXItems(items);
             origComp(items, errors);
             return;
         }
         if (!SRLIsSessionTeardownAllowed()) {
             NSArray *restored = SRLVaultRestoreFXItems();
             if ([restored count] > 0) {
+                SRLLog(@"FX SSO fetch empty; restored %lu account(s) from vault", (unsigned long)[restored count]);
                 origComp(restored, @[]);
                 return;
             }
@@ -1824,6 +2312,7 @@ static void hook_fxRemove(id self, SEL _cmd, id request, id completion) {
                              [loc rangeOfString:@"_removeSavedAccountCredentials"].location == NSNotFound);
             BOOL isFBWipe = [loc isEqualToString:@"FBCachedCredentialsPersister::clearCachedFXCredentials"];
             if (isLSWipe || isFBWipe) {
+                SRLLog(@"blocked FX credential wipe (%@)", loc);
                 if (completion) {
                     SRLFXRemoveCompletion cbCopy = [(SRLFXRemoveCompletion)completion copy];
                     dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
@@ -1838,6 +2327,14 @@ static void hook_fxRemove(id self, SEL _cmd, id request, id completion) {
     gOrigFXRemove(self, _cmd, request, completion);
 }
 
+static OSStatus hook_lsKCDeleteItemAGService(id self, SEL _cmd, id accessGroup, id service) {
+    if (!SRLIsSessionTeardownAllowed() && SRLIsVaultedServiceID(service)) {
+        SRLLog(@"blocked LSKeychainCommon delete of %@", service);
+        return errSecSuccess;
+    }
+    return gOrigLSKCDeleteItemAGService(self, _cmd, accessGroup, service);
+}
+
 static id hook_lsInitPersister(id self, SEL _cmd, id keychainController, NSUInteger availability) {
     // Force availability = 1 (kSecAttrAccessibleAfterFirstUnlock) so background wake/respring stays readable.
     (void)availability;
@@ -1845,7 +2342,8 @@ static id hook_lsInitPersister(id self, SEL _cmd, id keychainController, NSUInte
 }
 
 static void hook_lsClearCachedCreds(id self, SEL _cmd, id completion) {
-    if (!SRLIsSessionTeardownAllowed()) {
+    if (gIsAppExtension || !SRLIsSessionTeardownAllowed()) {
+        SRLLog(@"blocked clearCachedCredentialsWithCompletion:");
         if (completion) {
             SRLClearCredsCompletion cbCopy = [(SRLClearCredsCompletion)completion copy];
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
@@ -1911,6 +2409,7 @@ static id hook_lsAuthSettingsRead(id self, SEL _cmd, id key, id defaultValue) {
         if (!SRLIsSessionTeardownAllowed()) {
             NSString *restored = SRLVaultGetUUIDForKey(@"loginUUID", @"lsItems", kSRLServiceMessenger);
             if ([restored length] > 0) {
+                SRLLog(@"LSAuthSettings MSGLoginUUIDKey empty; restored from vault");
                 return restored;
             }
         }
@@ -1921,6 +2420,7 @@ static id hook_lsAuthSettingsRead(id self, SEL _cmd, id key, id defaultValue) {
         }
         NSString *restored = SRLVaultGetUUIDForKey(@"lsMachineID", nil, nil);
         if ([restored length] > 0) {
+            SRLLog(@"LSAuthSettings LSMachineIDKey empty; restored from vault");
             return restored;
         }
     }
@@ -1935,12 +2435,14 @@ static void hook_lsAuthSettingsWrite(id self, SEL _cmd, id value, id key) {
                 SRLSetAuthoritativeLoginUUID((NSString *)value, NO);
                 SRLVaultSaveUUIDForKey(@"loginUUID", (NSString *)value);
             } else if (!SRLIsSessionTeardownAllowed()) {
+                SRLLog(@"blocked LSAuthSettings clearing MSGLoginUUIDKey");
                 return;
             }
         } else if ([k isEqualToString:kSRLDefaultsMachineIDKey]) {
             if ([value isKindOfClass:[NSString class]] && [(NSString *)value length] > 0) {
                 SRLVaultSaveUUIDForKey(@"lsMachineID", (NSString *)value);
             } else {
+                SRLLog(@"blocked LSAuthSettings clearing LSMachineIDKey");
                 return;
             }
         }
@@ -1985,7 +2487,10 @@ static void hook_fbRemoveItemAsync(id self, SEL _cmd, id q, id ok, id err) {
 }
 
 static void hook_fbHandleInvalidToken(id self, SEL _cmd, id note) {
-    if (!SRLIsExplicitLogoutActive()) return;
+    if (!SRLIsExplicitLogoutActive()) {
+        SRLLog(@"blocked FB _handleInvalidAccessToken:");
+        return;
+    }
     gOrigFBHandleInvalidToken(self, _cmd, note);
 }
 
@@ -1995,7 +2500,10 @@ static id hook_fbInitPersister(id self, SEL _cmd, id keychainController, NSUInte
 }
 
 static void hook_fbResetSessionStore(id self, SEL _cmd) {
-    if (!SRLIsSessionTeardownAllowed()) return;
+    if (!SRLIsSessionTeardownAllowed()) {
+        SRLLog(@"blocked FB resetSessionStore");
+        return;
+    }
     gOrigFBResetSessionStore(self, _cmd);
 }
 
@@ -2016,6 +2524,7 @@ static void hook_fbCompletedSwitch(
 }
 
 static BOOL hook_fbDoesUUIDMatch(id self, SEL _cmd, id loginUUID) {
+    if (gIsAppExtension) return YES;
     BOOL matches = gOrigFBDoesUUIDMatch(self, _cmd, loginUUID);
     if (matches) {
         if ([loginUUID isKindOfClass:[NSString class]] && [(NSString *)loginUUID length] > 0) {
@@ -2023,9 +2532,10 @@ static BOOL hook_fbDoesUUIDMatch(id self, SEL _cmd, id loginUUID) {
         }
         return YES;
     }
-    if (!SRLIsExplicitLogoutActive() && [loginUUID isKindOfClass:[NSString class]] && [(NSString *)loginUUID length] > 0) {
+    if (!SRLIsSessionTeardownAllowed() && [loginUUID isKindOfClass:[NSString class]] && [(NSString *)loginUUID length] > 0) {
         NSString *saved = SRLVaultGetUUIDForKey(@"fbLoginUUID", @"fbItems", kSRLServiceFBGraph);
-        if ((saved && [saved isEqualToString:(NSString *)loginUUID]) || SRLVaultHasActiveSession()) {
+        if ((saved && [saved isEqualToString:(NSString *)loginUUID]) || SRLVaultHasActiveSessionForApp(YES)) {
+            SRLLog(@"forced FB doesLoginUUIDMatchUserDefaults: -> YES");
             return YES;
         }
     }
@@ -2040,8 +2550,89 @@ static void hook_fbPersistUUID(id self, SEL _cmd, id loginUUID) {
 }
 
 static void hook_fbClearUUID(id self, SEL _cmd) {
-    if (!SRLIsSessionTeardownAllowed()) return;
+    if (gIsAppExtension || !SRLIsSessionTeardownAllowed()) {
+        SRLLog(@"blocked FB clearLoginUUIDFromUserDefaults");
+        return;
+    }
     gOrigFBClearUUID(self, _cmd);
+}
+
+static void hook_fbDeleteLoggedInUIDCache(id self, SEL _cmd) {
+    if (gIsAppExtension || (!SRLIsSessionTeardownAllowed() && SRLVaultHasActiveSessionForApp(YES))) {
+        SRLLog(@"blocked FB deleteLoggedInUserIDFromCache");
+        return;
+    }
+    gOrigFBDeleteLoggedInUIDCache(self, _cmd);
+}
+
+static void hook_fbDeletePersistedCookies(id self, SEL _cmd) {
+    if (gIsAppExtension || (!SRLIsSessionTeardownAllowed() && SRLVaultHasActiveSessionForApp(YES))) {
+        SRLLog(@"blocked FB deletePersistedHTTPCookies");
+        return;
+    }
+    gOrigFBDeletePersistedCookies(self, _cmd);
+}
+
+static void SRLRegisterFBSessionStore(id store) {
+    if (!store) return;
+    os_unfair_lock_lock(&gLogoutLock);
+    if (!gWeakFBSessionStores) {
+        gWeakFBSessionStores = [[NSHashTable weakObjectsHashTable] retain];
+    }
+    [gWeakFBSessionStores addObject:store];
+    os_unfair_lock_unlock(&gLogoutLock);
+}
+
+static id SRLCopyActiveFBSessionStore(void) {
+    os_unfair_lock_lock(&gLogoutLock);
+    id store = [[gWeakFBSessionStores anyObject] retain];
+    os_unfair_lock_unlock(&gLogoutLock);
+    return [store autorelease];
+}
+
+static id hook_fbInitSessionStoreAppGroup(id self, SEL _cmd, id appGroup) {
+    id inst = gOrigFBInitSessionStoreAppGroup(self, _cmd, appGroup);
+    if (inst) SRLRegisterFBSessionStore(inst);
+    return inst;
+}
+
+static id hook_fbInitLoginHelperStore(id self, SEL _cmd, id store, id rootWindow, id app, id delegate) {
+    id inst = gOrigFBInitLoginHelperStore(self, _cmd, store, rootWindow, app, delegate);
+    if (inst && store) {
+        SRLRegisterFBSessionStore(store);
+        objc_setAssociatedObject(inst, &kSRLAssocAPISessionStoreKey, store, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return inst;
+}
+
+static void hook_fbPresentLoginUI(id self, SEL _cmd) {
+    static __thread BOOL tInFBRelogin = NO;
+    if (!gIsAppExtension && !SRLIsSessionTeardownAllowed() && SRLVaultHasActiveSessionForApp(YES)) {
+        id store = objc_getAssociatedObject(self, &kSRLAssocAPISessionStoreKey);
+        if (!store) store = SRLCopyActiveFBSessionStore();
+        if (store) {
+            SEL reloadSel = sel_registerName("reloadSessionStoreIfWasLocked");
+            if ([store respondsToSelector:reloadSel]) {
+                ((VoidNoArgIMP)objc_msgSend)(store, reloadSel);
+            }
+            SEL tokSel = sel_registerName("accessToken");
+            id tok = [store respondsToSelector:tokSel]
+                ? ((NoArgObjIMP)objc_msgSend)(store, tokSel)
+                : nil;
+            if (tok != nil) {
+                SEL bgSel = sel_registerName("_performLoginInBackground:");
+                if (!tInFBRelogin && [self respondsToSelector:bgSel]) {
+                    tInFBRelogin = YES;
+                    ((VoidBoolIMP)objc_msgSend)(self, bgSel, NO);
+                    tInFBRelogin = NO;
+                }
+                SRLLog(@"suppressed FB login UI; session store still has a token, retried background login");
+                return;
+            }
+        }
+    }
+    SRLLog(@"KICK SLIPPED: FB login UI shown (explicitLogout=%d)", (int)SRLIsExplicitLogoutActive());
+    gOrigFBPresentLoginUI(self, _cmd);
 }
 
 static inline BOOL SRLIsExplicitFBLogoutSource(NSUInteger logoutSource) {
@@ -2060,6 +2651,7 @@ static id hook_fbLogoutVC5(
             SRLBeginExplicitLogout();
         }
     }
+    SRLLog(@"FBLogoutViewController(5) source=%lu reason=%@", (unsigned long)logoutSource, logoutReason);
     return gOrigFBLogoutVC5(self, _cmd, accessToken, logoutReason, logoutSource, session, successBlock);
 }
 
@@ -2076,6 +2668,7 @@ static id hook_fbLogoutVC7(
             SRLBeginExplicitLogout();
         }
     }
+    SRLLog(@"FBLogoutViewController(7) source=%lu reason=%@ target=%@", (unsigned long)logoutSource, logoutReason, targetProfileName);
     return gOrigFBLogoutVC7(self, _cmd, accessToken, logoutReason, logoutSource, session, successBlock, targetProfileName, targetProfilePicUrl);
 }
 
@@ -2205,6 +2798,11 @@ static void SRLInstallLSEngineHooksLocked(void) {
     SRLReplaceMethod(kcMultiCls, "accessGroup", (IMP)hook_lsMultiAccessGroup, (void **)&gOrigLSMultiAccessGroup);
     SRLReplaceMethod(kcMultiCls, "loadItemsWithTargetQueue:onSuccess:onError:", (IMP)hook_lsMultiLoadItemsAsync, (void **)&gOrigLSMultiLoadItemsAsync);
 
+    Class lsKCCommonCls = objc_getClass("LSKeychainCommon");
+    if (lsKCCommonCls) {
+        SRLReplaceClassMethod(lsKCCommonCls, "deleteItemWithAccessGroup:service:", (IMP)hook_lsKCDeleteItemAGService, (void **)&gOrigLSKCDeleteItemAGService);
+    }
+
     Class authSettingsCls = objc_getClass("_TtC14LightSpeedAuth14LSAuthSettings");
     SRLReplaceClassMethod(authSettingsCls, "readStringForKey:defaultValue:", (IMP)hook_lsAuthSettingsRead, (void **)&gOrigLSAuthSettingsRead);
     SRLReplaceClassMethod(authSettingsCls, "writeString:forKey:", (IMP)hook_lsAuthSettingsWrite, (void **)&gOrigLSAuthSettingsWrite);
@@ -2236,6 +2834,7 @@ static void SRLInstallFBSessionHooksLocked(void) {
     Class fbPersisterCls = objc_getClass("FBCachedCredentialsPersister");
     SRLReplaceMethod(fbPersisterCls, "initWithKeychainController:availability:", (IMP)hook_fbInitPersister, (void **)&gOrigFBInitPersister);
 
+    SRLReplaceMethod(storeCls, "initWithAppGroup:", (IMP)hook_fbInitSessionStoreAppGroup, (void **)&gOrigFBInitSessionStoreAppGroup);
     SRLReplaceMethod(storeCls, "resetSessionStore", (IMP)hook_fbResetSessionStore, (void **)&gOrigFBResetSessionStore);
     SRLReplaceMethod(storeCls, "completedLoginWithProfile:userStorageServerKey:httpCookies:actingViewerInfo:delegatePageViewerInfo:underlyingAccountUser:analyticsClaim:", (IMP)hook_fbCompletedLogin, (void **)&gOrigFBCompletedLogin);
     SRLReplaceMethod(storeCls, "completedSwitchProfileWithProfile:userStorageServerKey:httpCookies:actingViewerInfo:delegatePageViewerInfo:underlyingAccountUser:analyticsClaim:didLogin:", (IMP)hook_fbCompletedSwitch, (void **)&gOrigFBCompletedSwitch);
@@ -2245,11 +2844,18 @@ static void SRLInstallFBSessionHooksLocked(void) {
     SRLReplaceMethod(uuidMgrCls, "persistLoginUUIDToUserDefaults:", (IMP)hook_fbPersistUUID, (void **)&gOrigFBPersistUUID);
     SRLReplaceMethod(uuidMgrCls, "clearLoginUUIDFromUserDefaults", (IMP)hook_fbClearUUID, (void **)&gOrigFBClearUUID);
 
+    Class uidCacheCls = objc_getClass("FBAPISessionLoggedInUserIDCache");
+    SRLReplaceMethod(uidCacheCls, "deleteLoggedInUserIDFromCache", (IMP)hook_fbDeleteLoggedInUIDCache, (void **)&gOrigFBDeleteLoggedInUIDCache);
+    Class cookiesMgrCls = objc_getClass("FBAPISessionHTTPCookiesManager");
+    SRLReplaceMethod(cookiesMgrCls, "deletePersistedHTTPCookies", (IMP)hook_fbDeletePersistedCookies, (void **)&gOrigFBDeletePersistedCookies);
+
     Class logoutVCCls = objc_getClass("FBLogoutViewController");
     SRLReplaceMethod(logoutVCCls, "initWithAccessToken:logoutReason:logoutSource:session:logoutSuccessfulBlock:", (IMP)hook_fbLogoutVC5, (void **)&gOrigFBLogoutVC5);
     SRLReplaceMethod(logoutVCCls, "initWithAccessToken:logoutReason:logoutSource:session:logoutSuccessfulBlock:targetProfileName:targetProfilePicUrl:", (IMP)hook_fbLogoutVC7, (void **)&gOrigFBLogoutVC7);
 
     Class loginHelperCls = objc_getClass("FBAppSessionLoginHelper");
+    SRLReplaceMethod(loginHelperCls, "initWithAPISessionStore:rootWindow:application:delegate:", (IMP)hook_fbInitLoginHelperStore, (void **)&gOrigFBInitLoginHelperStore);
+    SRLReplaceMethod(loginHelperCls, "presentLoginUIFromRootWindow", (IMP)hook_fbPresentLoginUI, (void **)&gOrigFBPresentLoginUI);
     SRLReplaceMethod(loginHelperCls, "performSwitchUserWithContext:", (IMP)hook_fbPerformSwitchUser, (void **)&gOrigFBPerformSwitchUser);
     SRLReplaceMethod(loginHelperCls, "queryUserSwitchWithContext:horizontalSwitchLoggingData:userSession:", (IMP)hook_fbQueryUserSwitch, (void **)&gOrigFBQueryUserSwitch);
     SRLReplaceMethod(loginHelperCls, "loginUserWithProfileSwitchParameters:didReactivateCachedUserSession:", (IMP)hook_fbLoginProfileSwitch, (void **)&gOrigFBLoginProfileSwitch);
@@ -2288,10 +2894,56 @@ __attribute__((constructor))
 static void W00TAntiInit(void) {
     @autoreleasepool {
         NSString *bundlePath = [[NSBundle mainBundle] bundlePath];
-        if (![bundlePath hasSuffix:@".appex"]) {
-            W00TAntiInstallHooksIfReady();
-            // Always register dyld image callback so lazy-loaded frameworks get hooked on load.
-            _dyld_register_func_for_add_image(W00TAntiImageAddedCallback);
+        gIsAppExtension = [bundlePath hasSuffix:@".appex"];
+        // Extensions share the keychain but not the app sandbox/vault, so leave them untouched.
+        if (gIsAppExtension) return;
+        W00TAntiInstallHooksIfReady();
+        // Always register dyld image callback so lazy-loaded frameworks get hooked on load.
+        _dyld_register_func_for_add_image(W00TAntiImageAddedCallback);
+        SRLLog(@"w00tanti loaded in %@", [[NSBundle mainBundle] bundleIdentifier]);
+        // Flush pending vault writes before the app can be suspended or killed from the switcher.
+        for (NSString *flushName in @[@"UIApplicationWillResignActiveNotification",
+                                      @"UIApplicationDidEnterBackgroundNotification",
+                                      @"UIApplicationWillTerminateNotification"]) {
+            [[NSNotificationCenter defaultCenter] addObserverForName:flushName
+                                                              object:nil
+                                                               queue:nil
+                                                          usingBlock:^(NSNotification *note) {
+                (void)note;
+                dispatch_sync(SRLVaultQueue(), ^{
+                    @autoreleasepool {
+                        SRLFlushVaultLocked();
+                    }
+                });
+                dispatch_async(SRLLogQueue(), ^{
+                    @autoreleasepool {
+                        SRLFlushLogLocked();
+                    }
+                });
+            }];
+        }
+        {
+            [[NSNotificationCenter defaultCenter] addObserverForName:kSRLNotifProtectedDataAv
+                                                              object:nil
+                                                               queue:nil
+                                                          usingBlock:^(NSNotification *note) {
+                (void)note;
+                dispatch_async(SRLVaultQueue(), ^{
+                    @autoreleasepool {
+                        (void)SRLLoadVaultLocked();
+                    }
+                    if (!SRLIsSessionTeardownAllowed()) {
+                        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                            @autoreleasepool {
+                                NSString *lsUUID = SRLVaultGetUUIDForKey(@"loginUUID", @"lsItems", kSRLServiceMessenger);
+                                if ([lsUUID length] > 0) SRLSyncLoginUUIDToDefaults(lsUUID, NO);
+                                NSString *fbUUID = SRLVaultGetUUIDForKey(@"fbLoginUUID", @"fbItems", kSRLServiceFBGraph);
+                                if ([fbUUID length] > 0) SRLSyncLoginUUIDToDefaults(fbUUID, YES);
+                            }
+                        });
+                    }
+                });
+            }];
         }
     }
 }

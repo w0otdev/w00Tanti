@@ -5,8 +5,14 @@ on:
   push:
     paths:
       - 'Tweak.m'
+      - 'W00TLiquidTabs.swift'
+      - 'W00TAccent.h'
+      - 'W00TPerformance.h'
       - 'w00tanti.m'
       - 'W00TLayout.m'
+      - 'W00TReza.m'
+      - 'W00TRezaConfig.h'
+      - 'W00TRezaSettings.h'
       - 'Makefile'
       - 'Makefile.layout'
       - '.github/workflows/build.yml'
@@ -20,7 +26,7 @@ jobs:
       - name: Build W00TW34K.dylib, w00tanti.dylib & W00TLayout.dylib (arm64, iOS 15.1+)
         run: |
           make
-          for d in build/W00TW34K.dylib build/w00tanti.dylib build/W00TLayout.dylib; do
+          for d in build/W00TW34K.dylib build/w00tanti.dylib build/W00TLayout.dylib build/W00TReza.dylib; do
             echo "=== $d ==="
             file "$d"
             otool -L "$d"
@@ -44,3 +50,9 @@ jobs:
         with:
           name: W00TLayout-arm64
           path: build/W00TLayout.dylib
+
+      - name: Upload W00TReza artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: W00TReza-arm64
+          path: build/W00TReza.dylib
