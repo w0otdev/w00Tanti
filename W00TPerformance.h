@@ -92,7 +92,7 @@ static void W00TInstallMessengerPerformance(void) {
     if (SRLIsFacebookApp() || !objc_getClass("LSAppDelegate") || !objc_getClass("MSGInboxViewController")) return;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        id saved = W00TRestorePreset(W00TPerformanceKey);
+        NSNumber *saved = W00TRestorePreset(W00TPerformanceKey);
         uint32_t defaults = W00TLimitPreviews | W00TLimitVideo | W00TLimitSearch | W00TLimitAI;
         atomic_store(&W00TPerformanceMask, [saved isKindOfClass:NSNumber.class] ? saved.unsignedIntValue : defaults);
 
