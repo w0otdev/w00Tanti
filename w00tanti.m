@@ -2381,14 +2381,6 @@ static void hook_udRemoveObjectForKey(id self, SEL _cmd, id key) {
     tInUDHook = prev;
 }
 
-static void hook_udRemovePersistentDomain(id self, SEL _cmd, id domainName) {
-    if (!SRLIsSessionTeardownAllowed()) {
-        SRLLog(@"blocked NSUserDefaults removePersistentDomainForName: %@", domainName);
-        return;
-    }
-    gOrigUDRemovePersistentDomain(self, _cmd, domainName);
-}
-
 static inline BOOL SRLIsBlockedSessionKickNotif(id name) {
     if (![name isKindOfClass:[NSString class]]) return NO;
     NSString *s = (NSString *)name;
