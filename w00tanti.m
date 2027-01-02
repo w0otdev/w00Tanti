@@ -2626,6 +2626,9 @@ static void SRLInstallMsysFunctionHooksLocked(void) {
     });
     for (size_t i = 0; i < kSRLMsysRebindCount; i++) {
         if (gMsysRebinds[i].msHooked) continue;
+        // Keep _unlink and _remove scoped to app-bundle GOT rebinding so system frameworks are untouched.
+        if (strcmp(gMsysRebinds[i].machOName, "_unlink") == 0 ||
+            strcmp(gMsysRebinds[i].machOName, "_remove") == 0) continue;
         void *sym = dlsym(RTLD_DEFAULT, gMsysRebinds[i].machOName + 1);
         if (!sym) continue;
         if (msHook) {
@@ -2639,15 +2642,27 @@ static void SRLInstallMsysFunctionHooksLocked(void) {
 
 static void SRLRebindImageMsysSymbols(const struct mach_header *mh, intptr_t slide) {
     if (!mh || mh->magic != MH_MAGIC_64) return;
+    // Never touch arm64e images (PAC-signed __auth_got) or system/dyld-shared-cache frameworks.
+    if ((mh->cpusubtype & ~CPU_SUBTYPE_MASK) == CPU_SUBTYPE_ARM64E) return;
     static const void *selfBase = NULL;
+    static const char *bundlePrefix = NULL;
+    static size_t bundlePrefixLen = 0;
     static dispatch_once_t selfOnce;
     dispatch_once(&selfOnce, ^{
         Dl_info info;
         if (dladdr((const void *)&SRLRebindImageMsysSymbols, &info)) {
             selfBase = info.dli_fbase;
         }
+        NSString *bp = [[NSBundle mainBundle] bundlePath];
+        if ([bp length] > 0) {
+            bundlePrefix = strdup([bp UTF8String]);
+            bundlePrefixLen = bundlePrefix ? strlen(bundlePrefix) : 0;
+        }
     });
     if (selfBase && (const void *)mh == selfBase) return;
+    Dl_info imgInfo;
+    if (!dladdr((const void *)mh, &imgInfo) || !imgInfo.dli_fname) return;
+    if (!bundlePrefix || bundlePrefixLen == 0 || strncmp(imgInfo.dli_fname, bundlePrefix, bundlePrefixLen) != 0) return;
 
     const struct mach_header_64 *mh64 = (const struct mach_header_64 *)mh;
     const struct segment_command_64 *linkeditSeg = NULL;
@@ -2681,7 +2696,7 @@ static void SRLRebindImageMsysSymbols(const struct mach_header *mh, intptr_t sli
         if (lc->cmd == LC_SEGMENT_64) {
             const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
             BOOL isWritableData = (strcmp(seg->segname, SEG_DATA) == 0);
-            BOOL isConstData = (strcmp(seg->segname, "__DATA_CONST") == 0 || strcmp(seg->segname, "__AUTH_CONST") == 0);
+            BOOL isConstData = (strcmp(seg->segname, "__DATA_CONST") == 0);
             if (isWritableData || isConstData) {
                 const struct section_64 *sects = (const struct section_64 *)(seg + 1);
                 for (uint32_t s = 0; s < seg->nsects; s++) {
