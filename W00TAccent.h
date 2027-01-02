@@ -30,8 +30,45 @@ static UIColor *SRLAccentColor(NSInteger row) {
                            blue:(rgb & 255) / 255.0 alpha:1];
 }
 
+static NSURL *W00TPresetsBackupURL(void) {
+    NSURL *library = [NSFileManager.defaultManager URLsForDirectory:NSLibraryDirectory
+                                                          inDomains:NSUserDomainMask].firstObject;
+    return [library URLByAppendingPathComponent:@"W00TPresets.plist"];
+}
+
+static void W00TSavePreset(NSString *key, id value) {
+    if (!key.length || !value) return;
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    [defaults setObject:value forKey:key];
+    [defaults synchronize];
+    NSURL *url = W00TPresetsBackupURL();
+    if (!url) return;
+    NSMutableDictionary *dict = [NSMutableDictionary dictionaryWithContentsOfURL:url] ?: [NSMutableDictionary dictionary];
+    dict[key] = value;
+    NSData *data = [NSPropertyListSerialization dataWithPropertyList:dict
+                                                              format:NSPropertyListBinaryFormat_v1_0
+                                                             options:0
+                                                               error:nil];
+    if (data.length) [data writeToURL:url options:NSDataWritingAtomic error:nil];
+}
+
+static id W00TRestorePreset(NSString *key) {
+    if (!key.length) return nil;
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    id val = [defaults objectForKey:key];
+    if (val) return val;
+    NSDictionary *dict = [NSDictionary dictionaryWithContentsOfURL:W00TPresetsBackupURL()];
+    val = dict[key];
+    if (val) {
+        [defaults setObject:val forKey:key];
+        [defaults synchronize];
+    }
+    return val;
+}
+
 static NSInteger W00TAccentRow(NSString *key) {
-    NSInteger value = [[NSUserDefaults standardUserDefaults] integerForKey:key];
+    id raw = W00TRestorePreset(key);
+    NSInteger value = [raw respondsToSelector:@selector(integerValue)] ? [raw integerValue] : 0;
     return value > 0 && value <= SRLAccentCount ? value - 1 : -1;
 }
 
