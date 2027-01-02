@@ -1067,14 +1067,6 @@ static void SRLWriteUUIDToDefaultsObject(NSUserDefaults *ud, NSString *uuid, NSS
     tInUDHook = prev;
 }
 
-static void hook_udRemovePersistentDomain(id self, SEL _cmd, id domainName) {
-    if (!SRLIsSessionTeardownAllowed()) {
-        SRLLog(@"blocked NSUserDefaults removePersistentDomainForName: %@", domainName);
-        return;
-    }
-    gOrigUDRemovePersistentDomain(self, _cmd, domainName);
-}
-
 static void SRLSyncLoginUUIDToDefaults(NSString *uuid, BOOL isFB) {
     if (![uuid isKindOfClass:[NSString class]] || [uuid length] == 0) return;
     SRLSetAuthoritativeLoginUUID(uuid, isFB);
